@@ -91,7 +91,7 @@
                     data.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
             } else {
                 // Team owners sign in to the live auction only.
-                select.innerHTML = '<option value="">No auction is live right now</option>';
+                select.innerHTML = '<option value="">No auction is live</option>';
             }
         }).catch(err => {
             document.getElementById('team-select').innerHTML = '<option value="">Error loading teams</option>';
