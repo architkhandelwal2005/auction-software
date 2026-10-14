@@ -13,8 +13,12 @@
    asks the server.
 
    LiveFeed.get() resolves to the same object /api/live_data returns, a fresh
-   copy for each call (callers may change it). LiveFeed.timerLeft(state) is
-   the bid timer's seconds left, by the server's clock. */
+   copy for each call (callers may change it). LiveFeed.get(true) asks the
+   server even while the stream is trusted: for a screen that has just
+   changed something itself, whose push may still be on its way, and which
+   must not be shown the state from before its own change.
+   LiveFeed.timerLeft(state) is the bid timer's seconds left, by the
+   server's clock. */
 window.LiveFeed = (function () {
   let fullText = null;   // the last /api/live_data body
   let fullRev = null;    // its revision (X-Live-Rev)
@@ -84,10 +88,10 @@ window.LiveFeed = (function () {
     };
   }
 
-  async function get() {
+  async function get(fresh) {
     openStream();
     let live;
-    if (pushed && stream && stream.readyState === EventSource.OPEN && Date.now() - checkedAt < TRUST_MS) {
+    if (!fresh && pushed && stream && stream.readyState === EventSource.OPEN && Date.now() - checkedAt < TRUST_MS) {
       live = pushed;
     } else {
       const asked = Date.now();

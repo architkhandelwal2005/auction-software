@@ -57,10 +57,12 @@
             const [, force] = useState(0);
             const rerender = () => force(x => x + 1);
 
-            const load = useCallback(async () => {
+            // load(true) just after this phone changed something (see LiveFeed.get);
+            // the interval and the livefeed event call it without true.
+            const load = useCallback(async (fresh) => {
                 try {
                     const [ld, pl] = await Promise.all([
-                        LiveFeed.get(),
+                        LiveFeed.get(fresh === true),
                         fetch('/api/players').then(r=>r.json()).catch(()=>[]),
                     ]);
                     setData(ld); setPlayers(Array.isArray(pl)?pl:[]);
@@ -125,9 +127,9 @@
                     res = await post('/api/sell_player', { player_id: cur.id, team_id: parseInt(leader.id), sold_price: bid, override_category_max: true });
                     j = await res.json().catch(()=>({}));
                 }
-                if (!res.ok || j.error) { alert('Sale rejected: ' + (j.message || j.error || 'Unknown error')); await load(); return; }
+                if (!res.ok || j.error) { alert('Sale rejected: ' + (j.message || j.error || 'Unknown error')); await load(true); return; }
                 await post('/api/auction/state', { current_player:'', current_bid:0, category:'', base_price:0, photo_url:'', bidder_team_id:'', bidder_team_name:'', bidder_team_color:'' });
-                local.current = { player:null, bid:null, leaderId:null }; await load();
+                local.current = { player:null, bid:null, leaderId:null }; await load(true);
             });
             const pass = oneAtATime('pass', async () => {
                 if (!cur) return;
@@ -135,14 +137,14 @@
                 const res = await post('/api/action/pass', { player_id: cur.id });
                 if (!res.ok) { const j = await res.json().catch(()=>({})); alert('Pass failed: ' + (j.message || j.error || ('HTTP ' + res.status))); return; }
                 await post('/api/auction/state', { current_player:'', current_bid:0, category:'', base_price:0, photo_url:'', bidder_team_id:'', bidder_team_name:'', bidder_team_color:'' });
-                local.current = { player:null, bid:null, leaderId:null }; await load();
+                local.current = { player:null, bid:null, leaderId:null }; await load(true);
             });
             const draw = async (pick) => {
                 const p = pick || (unsold.length ? unsold[Math.floor(Math.random()*unsold.length)] : null);
                 if (!p) { alert('No players left in the pool.'); return; }
                 local.current = { player: String(p.id), bid: p.base_price||0, leaderId: null };
                 await post('/api/auction/state', { current_player: p.name, current_player_id: String(p.id), current_bid: p.base_price||0, category: p.category||'', base_price: p.base_price||0, photo_url: p.photo_url||'', bidder_team_id:'', bidder_team_name:'', bidder_team_color:'' });
-                await load();
+                await load(true);
             };
             // A team owner's phone bid waiting for the auctioneer.
             let waiting = null;
@@ -150,17 +152,17 @@
             const answer = oneAtATime('answer', async (accept) => {
                 const res = await post('/api/bid/answer', { accept, for_player_id: String(st.current_player_id || '') });
                 if (!res.ok) { const j = await res.json().catch(()=>({})); alert(j.message || 'That bid is gone'); }
-                await load();
+                await load(true);
             });
-            const setPhoneBids = async (mode) => { await post('/api/config', { config: { team_bidding: mode } }); await load(); };
+            const setPhoneBids = async (mode) => { await post('/api/config', { config: { team_bidding: mode } }); await load(true); };
 
             // Start a countdown on every screen, or stop it. Each new bid restarts it.
             const toggleTimer = oneAtATime('timer', async () => {
                 await post('/api/auction/state', { timer: st.timer_ends_at ? 0 : timerSecs });
-                await load();
+                await load(true);
             });
             const chooseTimerSecs = (secs) => { setTimerSecs(secs); try { localStorage.setItem('bidTimerSecs', String(secs)); } catch (e) {} };
-            const undo = oneAtATime('undo', async () => { if(!confirm('Undo the last sale?')) return; await post('/api/undo'); local.current={player:null,bid:null,leaderId:null}; await load(); });
+            const undo = oneAtATime('undo', async () => { if(!confirm('Undo the last sale?')) return; await post('/api/undo'); local.current={player:null,bid:null,leaderId:null}; await load(true); });
 
             return (
                 <div className="min-h-screen flex flex-col max-w-3xl mx-auto">
@@ -240,7 +242,7 @@
                                                     {t.logo_url ? <img src={t.logo_url} className="w-full h-full object-contain" /> : (t.name||'T')[0]}
                                                 </div>
                                                 <div className="min-w-0 flex-1">
-                                                    <div className="font-extrabold text-white text-sm truncate">{t.name}</div>
+                                                    <div className="font-extrabold text-white text-sm leading-tight line-clamp-2 break-words">{t.name}</div>
                                                     <div className="text-[0.6rem] font-bold text-zinc-500">Purse {fmtL(t.remaining_budget)} · Max {fmtL(maxBid)}</div>
                                                 </div>
                                             </div>

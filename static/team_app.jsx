@@ -90,9 +90,11 @@ const TeamApp = () => {
         }
     };
 
-    const fetchLive = async () => {
+    // fetchLive(true) just after this phone bid (see LiveFeed.get); the
+    // interval and the livefeed event call it without true.
+    const fetchLive = async (fresh) => {
         try {
-            const data = await LiveFeed.get();
+            const data = await LiveFeed.get(fresh === true);
             // /api/live_data returns the player on the block inside `auction_state`
             // as flat strings (current_player is a NAME, not an object). The views
             // below want a player object, so build one here.
@@ -308,7 +310,7 @@ const TeamApp = () => {
                                         </div>
                                     </div>
                                 </div>
-                                <PhoneBid liveData={liveData} team={team} onDone={fetchLive} />
+                                <PhoneBid liveData={liveData} team={team} onDone={() => fetchLive(true)} />
                             </div>
                         ) : (
                             <div className="p-10 flex flex-col items-center justify-center text-center opacity-50">

@@ -765,12 +765,17 @@
   }
 
   const prevPurse = new Map();
+  // The rows as last drawn. Redrawn only when they change: every screen
+  // refreshes each few seconds, and a row replaced between a click's press
+  // and release swallows that click (the auctioneer's bid for that team).
+  let teamsHtml = null;
   function paintTeams() {
     if (!state.teams.length) {
+      teamsHtml = null;
       teamRows.innerHTML = `<div class="team-empty">NO TEAMS CONFIGURED</div>`;
       return;
     }
-    teamRows.innerHTML = state.teams.map((t, i) => {
+    const html = state.teams.map((t, i) => {
       const color = t.color || TEAM_FALLBACK_COLORS[i % TEAM_FALLBACK_COLORS.length];
       const initials = String(t.name || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || 'T';
       const logo = t.logo_url
@@ -790,17 +795,20 @@
           <div class="team-bar"><i style="width:${pct.toFixed(1)}%"></i></div>
         </div>`;
     }).join('');
-
-    // brief highlight on any purse that changed
-    state.teams.forEach(t => {
-      const before = prevPurse.get(t.id);
-      if (before !== undefined && before !== t.remaining_budget) {
-        const row = teamRows.querySelector(`[data-team-id="${CSS.escape(String(t.id))}"]`);
-        if (row) { row.classList.add('team-flash'); setTimeout(() => row.classList.remove('team-flash'), 500); }
-      }
-      prevPurse.set(t.id, t.remaining_budget);
-    });
-    fitTeamPanel();
+    if (html !== teamsHtml) {
+      teamsHtml = html;
+      teamRows.innerHTML = html;
+      // brief highlight on any purse that changed
+      state.teams.forEach(t => {
+        const before = prevPurse.get(t.id);
+        if (before !== undefined && before !== t.remaining_budget) {
+          const row = teamRows.querySelector(`[data-team-id="${CSS.escape(String(t.id))}"]`);
+          if (row) { row.classList.add('team-flash'); setTimeout(() => row.classList.remove('team-flash'), 500); }
+        }
+        prevPurse.set(t.id, t.remaining_budget);
+      });
+    }
+    fitTeamPanel();   // also after a template change, which restyles the same rows
   }
 
   function paintAll() {
@@ -965,7 +973,10 @@
     }));
 
     // Apply stage settings from admin panel
-    const newSport = (st.auction_sport || '').toLowerCase();
+    // Until the stage's own sport is chosen, the sport picked in the setup
+    // wizard: otherwise the stage opened in a generic look and changed to the
+    // sport's look at the first draw, in front of the audience.
+    const newSport = (st.auction_sport || cfg.sport_theme || '').toLowerCase();
     const newMode = st.auction_template_mode || 'fixed';
     const rawFixed = st.auction_template || 'arena';
     const newFixed = PB_ALIAS[rawFixed] || rawFixed;   // map retired template names
@@ -998,7 +1009,7 @@
       }
     } else if (!currentPlayerName && prevPlayerName !== null) {
       prevPlayerName = null;
-    } else if (!currentPlayerName && stageTemplateMode === 'fixed' && stageFixedTemplate !== stage.dataset.template) {
+    } else if (!currentPlayerName && stageTemplateMode === 'fixed' && resolveFixedTemplate() !== stage.dataset.template) {
       setTemplate(resolveFixedTemplate());
     }
 
@@ -1067,7 +1078,8 @@
   const demoCycle = _dp.get('cycle') === '1';
   let demoIndex = Math.max(0, (parseInt(_dp.get('p'), 10) || 1) - 1);
 
-  async function poll() {
+  // fresh: just after this screen changed something (see LiveFeed.get).
+  async function poll(fresh) {
     if (demoMode) {
       ingest(demoPayload(demoIndex));
       if (demoCycle) demoIndex++;
@@ -1075,7 +1087,7 @@
       return;
     }
     try {
-      ingest(await LiveFeed.get());
+      ingest(await LiveFeed.get(fresh));
       state.connected = true;
     } catch (_) {
       state.connected = false;
@@ -1189,8 +1201,16 @@
     if (!panel || !grid) return;
     panel.style.zoom = '';
     // The panel can be stretched to the grid and clip its own rows, so its
-    // content height (scrollHeight) is what must fit.
-    const avail = grid.clientHeight, need = Math.max(panel.offsetHeight, panel.scrollHeight);
+    // content height (scrollHeight) is what must fit. The rows share the
+    // panel's height too, and with many teams a row ends up shorter than its
+    // name and label, cutting the label in half: count that shortfall.
+    let short = 0;
+    panel.querySelectorAll('.team-row').forEach(row => {
+      const cs = getComputedStyle(row);
+      const content = Math.max(0, ...Array.from(row.children, c => c.offsetHeight));
+      short += Math.max(0, content + parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom) - row.clientHeight);
+    });
+    const avail = grid.clientHeight, need = Math.max(panel.offsetHeight, panel.scrollHeight) + short;
     if (avail && need > avail) panel.style.zoom = (avail / need).toFixed(3);
   }
   window.__fitTeamPanel = fitTeamPanel;
@@ -1418,16 +1438,29 @@
       toastTimer = setTimeout(() => { toastEl.style.opacity = '0'; }, 2800);
     }
 
-    function showIdle() {
+    /* When this screen last changed the bar itself (drew, sold, passed,
+       undid…). An answer the server gave before that is older than the bar:
+       acted on, it put a player just sold or passed back on the bar. */
+    let localBarAt = 0;
+    // fromServer: the server's state moved the bar, not the auctioneer here.
+    function showIdle(fromServer) {
+      if (!fromServer) localBarAt = Date.now();
       adminIdle.style.display = '';
       adminActive.style.display = 'none';
       adminPlayer = null;
       adminBidder = null;      // no player on the block, so no leading bid
     }
 
-    function showActive(player, bid) {
-      // A different player on the block means the previous bidder is stale.
-      if (!adminPlayer || String(adminPlayer.id) !== String(player.id)) adminBidder = null;
+    function showActive(player, bid, fromServer) {
+      if (!fromServer) localBarAt = Date.now();
+      // A different player on the block means the previous bidder is stale,
+      // and so is the team chosen for SOLD: left on the last buyer, SOLD
+      // gave a player nobody bid on to that team. (A bid already made for
+      // this player is picked up again by syncAdminBid.)
+      if (!adminPlayer || String(adminPlayer.id) !== String(player.id)) {
+        adminBidder = null;
+        if (adminTeamSel) adminTeamSel.value = '';
+      }
       adminPlayer = player;
       adminBid = bid;
       // adminPlayerCat/adminPlayerName labels were removed from the admin bar
@@ -1456,8 +1489,13 @@
     }
 
     let bidPostTimer = null;
+    let bidSeq = 0;                      // taps so far; only the newest one's send ends bidInFlight
+    let bidChain = Promise.resolve();    // one bid send at a time, in tap order
 
-    /* Push the current bid (and who bid it) to the server, then refresh. */
+    /* Push the current bid (and who bid it) to the server, then refresh.
+       Quick taps: a tap made while an earlier one is still being sent must
+       not let that earlier send end bidInFlight, or syncAdminBid puts the
+       server's older bid back on screen and the next tap counts from it. */
     function pushBid() {
       adminBidDisplay.value = adminBid;
       renderBidButtons();
@@ -1466,24 +1504,28 @@
       adminBidDisplay.classList.add('bid-pulse');
       updateTeamDropdown();          // affordability labels track the new bid
       clearTimeout(bidPostTimer);
+      const mine = ++bidSeq;
       bidInFlight = true;
-      bidPostTimer = setTimeout(async () => {
-        if (!adminPlayer) { bidInFlight = false; return; }   // sold or passed meanwhile: nothing to bid on
-        try {
-          await fetch('/api/auction/state', {
-            method: 'POST', headers: {'Content-Type':'application/json'},
-            body: JSON.stringify({
-              // No id (an older stage state): sent without, so not checked.
-              for_player_id: adminPlayer.id != null ? String(adminPlayer.id) : undefined,
-              current_bid: adminBid,
-              bidder_team_id: adminBidder ? String(adminBidder.id) : '',
-              bidder_team_name: adminBidder ? adminBidder.name : '',
-              bidder_team_color: adminBidder ? (adminBidder.color || '') : ''
-            })
-          });
-          await poll();
-        } catch(e) { console.error('bid update failed', e); }
-        bidInFlight = false;
+      bidPostTimer = setTimeout(() => {
+        bidChain = bidChain.then(async () => {
+          if (mine !== bidSeq) return;                         // a newer tap sends the newer bid
+          if (!adminPlayer) { bidInFlight = false; return; }   // sold or passed meanwhile: nothing to bid on
+          try {
+            await fetch('/api/auction/state', {
+              method: 'POST', headers: {'Content-Type':'application/json'},
+              body: JSON.stringify({
+                // No id (an older stage state): sent without, so not checked.
+                for_player_id: adminPlayer.id != null ? String(adminPlayer.id) : undefined,
+                current_bid: adminBid,
+                bidder_team_id: adminBidder ? String(adminBidder.id) : '',
+                bidder_team_name: adminBidder ? adminBidder.name : '',
+                bidder_team_color: adminBidder ? (adminBidder.color || '') : ''
+              })
+            });
+            await poll(true);
+          } catch(e) { console.error('bid update failed', e); }
+          if (mine === bidSeq) bidInFlight = false;
+        });
       }, 120);
     }
 
@@ -1608,9 +1650,15 @@
     }
 
     /* ── load all data from server ── */
-    async function loadAdminMeta() {
+    async function loadAdminMeta(fresh) {
       try {
-        const data = await LiveFeed.get();
+        const askedAt = Date.now();
+        const data = await LiveFeed.get(fresh);
+        // Whether this answer may move the bar: nothing changed it here since
+        // the question was asked. A routine refresh (not fresh) may also be
+        // answered from a push sent before this screen's own last change, so
+        // it waits until that change is a few seconds old.
+        const current = fresh ? localBarAt <= askedAt : askedAt - localBarAt > 3000;
 
         const cfg = data.config || {};
         adminPricing = BidRules.parse(cfg);
@@ -1629,9 +1677,17 @@
 
         const st = data.auction_state || {};
         if (adminSportSel && st.auction_sport) adminSportSel.value = st.auction_sport;
+        // Sold or passed from another screen (the control phone, a team's
+        // instant phone bid): this bar lets go of the player too. Older data
+        // only ever shows the player unsold, so it never triggers this.
+        if (current && adminPlayer && adminPlayer.id != null && !adminUnsoldPlayers.some(p => String(p.id) === String(adminPlayer.id))) {
+          showIdle(true);
+        }
         buildTemplateOptions(st.auction_template);
 
-        if (st.current_player && !adminPlayer) {
+        if (!current) {
+          // An older answer: the bar stays as this screen last set it.
+        } else if (st.current_player && !adminPlayer) {
           // By id: two players may share a name.
           const full = (st.current_player_id && adminUnsoldPlayers.find(p => String(p.id) === String(st.current_player_id)))
             || adminUnsoldPlayers.find(p => p.name === st.current_player);
@@ -1639,9 +1695,9 @@
             id: null, name: st.current_player, category: st.category || '',
             base_price: parseFloat(st.base_price) || 0, photo_url: st.photo_url || ''
           };
-          showActive(full || fallback, parseFloat(st.current_bid) || 0);
+          showActive(full || fallback, parseFloat(st.current_bid) || 0, true);
         } else if (!st.current_player && !adminPlayer) {
-          showIdle();
+          showIdle(true);
         }
       } catch(e) {
         console.error('loadAdminMeta:', e);
@@ -1669,7 +1725,7 @@
         say('Now up for auction: ' + player.name +
             (player.category ? ', ' + player.category : '') +
             ', base price ' + (player.base_price || 0) + ' Lakhs');
-        poll();
+        poll(true);
       } catch(e) {
         console.error('putOnBlock:', e);
         toast('Failed to put player on block', 'err');
@@ -1679,7 +1735,7 @@
     /* ── refresh player list ── */
     async function refreshPlayers() {
       try {
-        const data = await LiveFeed.get();
+        const data = await LiveFeed.get(true);   // the wheel must not offer a player just sold
         adminUnsoldPlayers = (data.unsold_players || []).filter(p => p.status === 'unsold');
         adminTeams = data.teams || [];
         paintDrawCats();
@@ -1805,8 +1861,8 @@
         if (d.success) {
           toast('Undid: ' + (d.player_name || 'last action'), 'ok');
           showIdle();
-          poll();
-          await loadAdminMeta();
+          poll(true);
+          await loadAdminMeta(true);
         } else {
           toast(d.error || 'Nothing to undo', 'err');
         }
@@ -1911,8 +1967,8 @@
         });
         if (!res.ok) { const j = await res.json().catch(()=>({})); throw new Error(j.message || j.error || ('HTTP ' + res.status)); }
         showIdle();
-        poll();
-        await loadAdminMeta();
+        poll(true);
+        await loadAdminMeta(true);
         toast('Marked as UNSOLD', 'ok');
       } catch(e) {
         toast('Pass failed: ' + e.message, 'err');
@@ -1951,8 +2007,8 @@
         say('Sold! ' + soldName + ' goes to ' + (team ? team.name : 'team') +
             ' for ' + soldPrice + ' Lakhs!');
         showIdle();
-        poll();
-        await loadAdminMeta();
+        poll(true);
+        await loadAdminMeta(true);
         toast('SOLD to ' + (team ? team.name : 'team') + '!', 'ok');
       } catch(e) {
         toast('Not sold. ' + e.message, 'err');
@@ -1965,7 +2021,7 @@
       adminPhoneBids.onchange = () => fetch('/api/config', {
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ config: { team_bidding: adminPhoneBids.value } })
-      }).then(r => { if (!r.ok) throw new Error(); poll(); toast(adminPhoneBids.options[adminPhoneBids.selectedIndex].text, 'ok'); })
+      }).then(r => { if (!r.ok) throw new Error(); poll(true); toast(adminPhoneBids.options[adminPhoneBids.selectedIndex].text, 'ok'); })
         .catch(() => toast('Could not change phone bidding', 'err'));
     }
     const answerBid = accept => oneAtATime(async () => {
@@ -1976,7 +2032,7 @@
         });
         const j = await res.json().catch(() => ({}));
         if (!res.ok) toast(j.message || 'That bid is gone', 'err');
-        await poll();
+        await poll(true);
       } catch (e) { toast('Could not answer the bid', 'err'); }
     });
     if ($('adminBidAccept')) $('adminBidAccept').onclick = answerBid(true);
@@ -1996,7 +2052,7 @@
             body: JSON.stringify({ timer: running ? 0 : Number(adminTimerSecs.value) || 15 })
           });
           if (!res.ok) throw new Error('HTTP ' + res.status);
-          await poll();
+          await poll(true);
         } catch (e) {
           toast('Timer not changed: ' + e.message, 'err');
         }
@@ -2010,7 +2066,7 @@
         method: 'POST', headers: {'Content-Type':'application/json'},
         body: JSON.stringify({ current_player: '', current_player_id: '', current_bid: 0, category: '', base_price: 0, photo_url: '' })
       });
-      poll();
+      poll(true);
       openSpin('player');
     };
 
@@ -2158,8 +2214,8 @@
           confetti();
           say('Sold! ' + name + ' goes to ' + team.name + ' for ' + price + ' Lakhs!');
           showIdle();
-          poll();
-          await loadAdminMeta();
+          poll(true);
+          await loadAdminMeta(true);
           toast('Awarded to ' + team.name, 'ok');
         } catch(e) {
           toast('Award failed: ' + e.message, 'err');
@@ -2181,7 +2237,7 @@
     };
 
     /* ── initial load + periodic refresh ── */
-    loadAdminMeta();
+    loadAdminMeta(true);
     setInterval(loadAdminMeta, 4000);
   }
 })();

@@ -53,11 +53,11 @@ const MoreMenu = ({ items, className = "" }) => {
                 <span className="text-xs">More</span>
             </button>
             {open && (
-                <div className="absolute right-0 top-full mt-2 w-56 bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl shadow-black/60 py-2 z-50 anim-scaleIn origin-top-right">
+                <div className="absolute right-0 top-full mt-2 w-56 max-h-[calc(100vh-6rem)] overflow-y-auto custom-scrollbar bg-zinc-900 border border-zinc-700 rounded-2xl shadow-2xl shadow-black/60 py-2 z-50 anim-scaleIn origin-top-right">
                     {items.map((item, i) => item.divider ? (
                         <div key={i} className="border-t border-zinc-800 my-1.5"></div>
                     ) : (
-                        <button key={i} onClick={() => { setOpen(false); item.onClick?.(); }} className={`w-full text-left px-4 py-2.5 text-sm font-medium flex items-center gap-3 transition-colors ${item.danger ? 'text-red-400 hover:bg-red-500/10' : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'}`}>
+                        <button key={i} onClick={() => { setOpen(false); item.onClick?.(); }} className={`w-full text-left px-4 py-2 text-sm font-medium flex items-center gap-3 transition-colors ${item.danger ? 'text-red-400 hover:bg-red-500/10' : 'text-zinc-300 hover:bg-zinc-800 hover:text-white'}`}>
                             {item.icon && <i className={`fa-solid ${item.icon} w-4 text-center ${item.danger ? 'text-red-400' : 'text-zinc-500'}`}></i>}
                             <span>{item.label}</span>
                             {item.badge && <span className="ml-auto text-[0.6rem] font-bold text-zinc-500 bg-zinc-800 px-1.5 py-0.5 rounded">{item.badge}</span>}
@@ -173,7 +173,7 @@ const PresetsModal = ({ onLoadPreset, onClose }) => {
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 backdrop-blur-md anim-scaleIn" onClick={onClose}>
-            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 w-full max-w-xl shadow-2xl space-y-4" onClick={e=>e.stopPropagation()}>
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 w-full max-w-xl shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar" onClick={e=>e.stopPropagation()}>
                 <div className="flex justify-between items-center border-b border-slate-800 pb-3">
                     <div className="flex items-center gap-2.5">
                         <div className="w-9 h-9 rounded-xl bg-amber-500/20 text-amber-300 flex items-center justify-center text-lg"><i className="fa-solid fa-bolt"></i></div>
@@ -401,7 +401,7 @@ const TeamRosterModal = ({ team, onClose, teams = [], onChanged }) => {
                     </div>
                     <div>
                         <h2 className="fredoka text-4xl font-bold text-white leading-tight">{team.name}</h2>
-                        <p className="text-base text-slate-400 font-bold mt-1">{team.player_count||0} players acquired &bull; {fmtL((team.total_budget-team.remaining_budget))} spent</p>
+                        <p className="text-base text-slate-400 font-bold mt-1">{plural(team.player_count||0, 'player')} acquired &bull; {fmtL((team.total_budget-team.remaining_budget))} spent</p>
                     </div>
                 </div>
                 <button onClick={onClose} className="w-11 h-11 rounded-xl hover:bg-slate-800 flex items-center justify-center text-slate-400 hover:text-white transition shrink-0"><i className="fa-solid fa-xmark text-2xl"></i></button>
@@ -582,7 +582,7 @@ const TradeModal = ({ teams, onClose, onDone }) => {
     );
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md anim-scaleIn p-4" onClick={onClose}>
-            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 max-w-3xl w-full shadow-2xl space-y-4" onClick={e => e.stopPropagation()}>
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-6 max-w-3xl w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar" onClick={e => e.stopPropagation()}>
                 <div className="flex justify-between items-center pb-3 border-b border-slate-800">
                     <div>
                         <h3 className="fredoka text-xl font-bold text-white">Trade Players</h3>
@@ -670,7 +670,7 @@ const ShareModal = ({ teams, onClose }) => {
 
     return (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md anim-scaleIn" onClick={onClose}>
-            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-7 max-w-xl w-full shadow-2xl space-y-4" onClick={e => e.stopPropagation()}>
+            <div className="bg-slate-900 border border-slate-700 rounded-3xl p-7 max-w-xl w-full shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto custom-scrollbar" onClick={e => e.stopPropagation()}>
                 <div className="flex justify-between items-center pb-4 border-b border-slate-800">
                     <div className="flex items-center gap-3">
                         <div className="w-10 h-10 rounded-xl bg-purple-500/20 text-purple-400 border border-purple-500/30 flex items-center justify-center text-lg">🔗</div>
@@ -2097,7 +2097,10 @@ function App() {
                 if (asRes.ok) {
                     const asData = await asRes.json();
                     setSavedAuctionState(asData.current_player ? asData : null);
+                    // Until a stage sport is chosen, the stage uses the wizard's sport.
+                    const wizardSport = (cd.config || {}).sport_theme;
                     if (asData.auction_sport) setAuctionSport(asData.auction_sport);
+                    else if (SPORT_TEMPLATE_OPTIONS[wizardSport]) setAuctionSport(wizardSport);
                     if (asData.auction_template_mode) setTemplateMode(asData.auction_template_mode);
                     if (asData.auction_template) setFixedTemplate(asData.auction_template);
                     setDrawCategory(asData.draw_category || '');
@@ -2651,6 +2654,13 @@ function App() {
         });
         const categoriesStats = stats?.categories || [];
         const totalSpent = stats?.total_spent || 0;
+        // Ended: read-only until reopened, and the report is open.
+        const ended = auctionInfo?.status === 'ended' || auctionInfo?.status === 'purged';
+        // The template the stage shows: the chosen one if it belongs to this
+        // sport, otherwise the sport's first (as the stage itself resolves it).
+        const tplOptions = SPORT_TEMPLATE_OPTIONS[auctionSport] || SPORT_TEMPLATE_OPTIONS.cricket;
+        const shownTemplate = tplOptions.find(t => t.id === fixedTemplate) || tplOptions[0];
+        const keptDays = daysLeft(auctionInfo?.purge_after);
 
         return <div className="min-h-screen bg-gradient-to-br from-[#090d16] via-[#0f172a] to-[#090d16] text-white">
             <Confetti show={showConfetti} />
@@ -2702,7 +2712,7 @@ function App() {
                         <span className="text-slate-700">•</span>
                         <span><span className="text-amber-400">{fmtL(totalSpent)}</span> spent</span>
                         <span className="text-slate-700">•</span>
-                        <span><span className="text-blue-400">{unsoldPlayers.length}</span> remaining</span>
+                        <span><span className="text-blue-400">{stats?.unsold||0}</span> remaining</span>
                     </div>
 
                     {/* Right: Actions */}
@@ -2739,14 +2749,13 @@ function App() {
                             {icon:'fa-rotate', label:'Re-sync from Sheet', onClick:resyncSheet},
                             {icon:'fa-images', label:'Fetch Photos from Drive', onClick:fetchDrivePhotos},
                             {divider:true},
-                            ...(auctionInfo?.status === 'ended' || auctionInfo?.status === 'purged'
+                            ...(ended
                                 ? [{icon:'fa-rotate-left', label:'Reopen Auction', onClick:reopenAuction}]
                                 : [{icon:'fa-flag-checkered', label:'End Auction', onClick:endAuction}]),
                             {icon:'fa-print',
-                             label: (auctionInfo?.status === 'ended' || auctionInfo?.status === 'purged')
-                                 ? 'Print Report' : 'Print Report (ends auction first)',
+                             label: ended ? 'Print Report' : 'Print Report (ends auction first)',
                              onClick:()=>{
-                                 if(auctionInfo?.status === 'ended' || auctionInfo?.status === 'purged') window.open('/report','_blank');
+                                 if(ended) window.open('/report','_blank');
                                  else alert('Click "End Auction" first. The report is a record of a finished auction, so it stays locked until then.');
                              }},
                             {divider:true},
@@ -2756,8 +2765,13 @@ function App() {
                             {icon:'fa-right-from-bracket', label:'Logout', danger:true, onClick:()=>window.location.href='/logout'},
                         ]} />
 
-                        {/* Primary CTA */}
-                        {savedAuctionState?.current_player ? (
+                        {/* Primary CTA: the report once ended, else the stage */}
+                        {ended ? (
+                            <button onClick={()=>window.open('/report','_blank')}
+                                className="bg-gradient-to-r from-blue-500 to-indigo-600 hover:from-blue-400 hover:to-indigo-500 text-white font-extrabold text-xs px-5 py-2 rounded-xl hover:scale-105 transition shadow-lg shadow-blue-500/20 flex items-center gap-1.5 uppercase tracking-wide">
+                                <i className="fa-solid fa-file-lines"></i> Report
+                            </button>
+                        ) : savedAuctionState?.current_player ? (
                             <button onClick={()=>goLive(false)}
                                 className="bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-400 hover:to-orange-500 text-black font-extrabold text-xs px-4 py-2 rounded-xl hover:scale-105 transition shadow-lg shadow-amber-500/20 flex items-center gap-1.5 uppercase tracking-wide">
                                 <i className="fa-solid fa-clapperboard"></i> Resume
@@ -2786,6 +2800,20 @@ function App() {
 
             {/* ── Body ── */}
             <div className="max-w-[1600px] mx-auto px-6 py-6 space-y-6">
+
+                {ended && <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 flex flex-wrap items-center gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-emerald-500/20 text-emerald-300 flex items-center justify-center shrink-0"><i className="fa-solid fa-flag-checkered"></i></div>
+                    <div className="flex-1 min-w-[16rem]">
+                        <div className="font-extrabold text-white">This auction has ended. The report is ready.</div>
+                        <div className="text-xs text-slate-400 font-bold mt-0.5">
+                            {auctionInfo?.status === 'purged'
+                                ? "Players' details and photos have been deleted; the report is kept."
+                                : <>Nothing can be sold or changed until you reopen it. Players' details and photos are kept {keptDays != null ? <>for {plural(keptDays, 'more day')}, until {(auctionInfo?.purge_after || '').slice(0, 10)}</> : 'for 10 days'}: download what you need before then.</>}
+                        </div>
+                    </div>
+                    <button onClick={()=>window.open('/report','_blank')} className="bg-emerald-500 hover:bg-emerald-400 text-black px-4 py-2 rounded-xl text-sm font-extrabold transition"><i className="fa-solid fa-file-lines mr-2"></i>Open Report</button>
+                    <button onClick={reopenAuction} className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-xl text-sm font-bold transition">Reopen</button>
+                </div>}
 
                 {/* ── OVERVIEW TAB ── */}
                 {dashTab === 'overview' && <>
@@ -2862,10 +2890,10 @@ function App() {
                                 <div className="space-y-1.5">
                                     <div className="text-[0.6rem] text-slate-400 font-extrabold uppercase tracking-widest">Template</div>
                                     <div className="flex gap-1.5 flex-wrap">
-                                        {(SPORT_TEMPLATE_OPTIONS[auctionSport] || SPORT_TEMPLATE_OPTIONS.cricket).map(t=>(
+                                        {tplOptions.map(t=>(
                                             <button key={t.id}
                                                 onClick={()=>{ setFixedTemplate(t.id); saveStageSettings(auctionSport, templateMode, t.id); }}
-                                                className={`px-3 py-1.5 rounded-xl border font-bold text-xs transition ${fixedTemplate===t.id?'bg-blue-500/20 border-blue-500/50 text-blue-300':'bg-slate-950 border-slate-700 text-slate-400 hover:text-white hover:border-slate-600'}`}>
+                                                className={`px-3 py-1.5 rounded-xl border font-bold text-xs transition ${shownTemplate.id===t.id?'bg-blue-500/20 border-blue-500/50 text-blue-300':'bg-slate-950 border-slate-700 text-slate-400 hover:text-white hover:border-slate-600'}`}>
                                                 {t.label}
                                             </button>
                                         ))}
@@ -2876,7 +2904,7 @@ function App() {
                         <p className="text-[0.55rem] text-slate-600 font-bold">
                             {templateMode==='random' ? 'Each new player gets a random template from the sport\'s pool — dramatic variety.' :
                              templateMode==='sequential' ? 'Templates rotate in order through the sport\'s pool on each new player.' :
-                             `Every player uses the ${fixedTemplate.charAt(0).toUpperCase()+fixedTemplate.slice(1)} template.`}
+                             `Every player uses the ${shownTemplate.label} template.`}
                             {' '} Changes are broadcast live to the Cinematic Stage.
                         </p>
                         {auctionSport==='multi' && (
@@ -2907,7 +2935,7 @@ function App() {
                                             <div className="w-8 h-8 rounded-lg flex items-center justify-center text-white font-bold text-xs shadow-md shrink-0" style={{background:t.color||'#3b82f6'}}>
                                                 {t.logo_url ? <img src={t.logo_url} className="w-6 h-6 object-contain" /> : t.name[0]}
                                             </div>
-                                            <h3 className="font-extrabold text-white text-sm truncate" title={t.name}>{t.name}</h3>
+                                            <h3 className="font-extrabold text-white text-sm leading-tight line-clamp-2 break-words" title={t.name}>{t.name}</h3>
                                         </div>
                                         <button onClick={e=>{e.stopPropagation();setEditTeam(t);}} title="Edit team" className="shrink-0 opacity-50 group-hover:opacity-100 text-slate-400 hover:text-amber-400 transition p-1">
                                             <i className="fa-solid fa-pen text-xs"></i>
@@ -3020,7 +3048,7 @@ function App() {
                     {searchWords.length > 0 && filteredPlayers.length === 0 && <div className="text-center py-8 text-slate-500 text-sm font-bold">No player matches “{playerSearch}”.</div>}
 
                     {/* Player grid */}
-                    <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-8 gap-2.5 max-h-[60vh] overflow-y-auto custom-scrollbar pr-1">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 xl:grid-cols-6 2xl:grid-cols-7 gap-2.5 max-h-[60vh] overflow-y-auto custom-scrollbar pr-1">
                         {filteredPlayers.map(p=><div key={p.id} className={`relative bg-slate-900/80 border rounded-xl p-2.5 flex items-center gap-2 hover:border-slate-700 transition group ${p.status==='sold'?'border-green-500/30 bg-green-500/5':'border-slate-800'}`}>
                             <div className="relative shrink-0">
                                 <PlayerPhoto url={p.photo_url} name={p.name} size={36} />
@@ -3030,8 +3058,8 @@ function App() {
                                 </label>
                             </div>
                             <div className="flex-1 min-w-0 cursor-pointer" onClick={()=>openPlayer(p)} title="Open player profile">
-                                <div className="font-extrabold text-white text-xs truncate">{p.name}</div>
-                                <div className="flex items-center gap-1 mt-0.5">{p.category&&<CatBadge category={p.category}/>}{p.team_role&&<RoleBadge role={p.team_role}/>}</div>
+                                <div className="font-extrabold text-white text-xs leading-tight line-clamp-2 break-words" title={p.name}>{p.name}</div>
+                                <div className="flex flex-wrap items-center gap-1 mt-0.5">{p.category&&<CatBadge category={p.category}/>}{p.team_role&&<RoleBadge role={p.team_role}/>}</div>
                             </div>
                             <div className="flex flex-col items-end gap-0.5 shrink-0">
                                 <span className="text-[0.55rem] text-slate-400 font-bold">{fmtL(p.base_price)}</span>
@@ -3064,10 +3092,12 @@ function App() {
 
             {/* ── Modals ── */}
             {editTeam && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md anim-scaleIn" onClick={()=>setEditTeam(null)}>
-                <form onSubmit={updateTeam} onClick={e=>e.stopPropagation()} className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-96 space-y-4 shadow-2xl">
+                <form onSubmit={updateTeam} onClick={e=>e.stopPropagation()} className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-96 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
                     <h3 className="fredoka text-lg font-bold text-white">Edit Franchise</h3>
-                    <input required type="text" className="w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editTeam.name} onChange={e=>setEditTeam({...editTeam,name:e.target.value})} />
-                    <input required type="number" className="w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editTeam.total_budget} onChange={e=>setEditTeam({...editTeam,total_budget:e.target.value})} />
+                    <label className="block text-xs font-bold text-slate-400">Team name
+                        <input required type="text" className="mt-1 w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editTeam.name} onChange={e=>setEditTeam({...editTeam,name:e.target.value})} /></label>
+                    <label className="block text-xs font-bold text-slate-400">Total purse (L)
+                        <input required type="number" min="0" step="any" className="mt-1 w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editTeam.total_budget} onChange={e=>setEditTeam({...editTeam,total_budget:e.target.value})} /></label>
                     <div className="flex items-center gap-2 flex-wrap"><label className="text-xs font-bold text-slate-400">Color:</label><input type="color" value={editTeam.color||'#3b82f6'} onChange={e=>setEditTeam({...editTeam,color:e.target.value})} className="w-10 h-10 rounded-lg cursor-pointer bg-transparent border-0" /></div>
                     {TeamLogoPicker({team:editTeam, setTeam:setEditTeam})}
                     <div className="flex gap-3"><button type="submit" disabled={teamBusy} className="flex-1 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white py-2.5 rounded-xl font-bold text-sm">{teamBusy?'Saving…':'Save'}</button><button type="button" onClick={()=>setEditTeam(null)} className="bg-slate-800 text-slate-300 px-5 py-2.5 rounded-xl font-bold text-sm">Cancel</button></div>
@@ -3097,7 +3127,7 @@ function App() {
             </div>}
 
             {editPlayer && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-md anim-scaleIn" onClick={()=>setEditPlayer(null)}>
-                <form onSubmit={updatePlayer} onClick={e=>e.stopPropagation()} className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-96 space-y-4 shadow-2xl">
+                <form onSubmit={updatePlayer} onClick={e=>e.stopPropagation()} className="bg-slate-900 border border-slate-700 rounded-2xl p-6 w-96 space-y-4 shadow-2xl max-h-[90vh] overflow-y-auto custom-scrollbar">
                     <h3 className="fredoka text-lg font-bold text-white">Player Profile</h3>
                     <input required type="text" className="w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editPlayer.name} onChange={e=>setEditPlayer({...editPlayer,name:e.target.value})} />
                     <select className="w-full bg-slate-950 border border-slate-700 text-white p-3 rounded-xl font-bold text-sm" value={editPlayer.category} onChange={e=>setEditPlayer({...editPlayer,category:e.target.value})}><option value="">Category</option>{categoryList.map(c=><option key={c}>{c}</option>)}</select>

@@ -48,7 +48,7 @@
                     <select id="team-select" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-emerald-500 outline-none">
                         <option value="">Loading teams...</option>
                     </select>
-                    <input type="password" id="team-pass" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Team PIN (6 digits from the auctioneer)" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-emerald-500 outline-none">
+                    <input type="password" id="team-pass" inputmode="numeric" autocomplete="one-time-code" maxlength="8" placeholder="Team PIN (6 digits)" title="The 6-digit PIN the auctioneer sent your team" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-emerald-500 outline-none">
                     <button onclick="loginTeam()" class="w-full bg-emerald-600 hover:bg-emerald-500 text-white font-bold py-3 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-emerald-500/20">
                         Login <i class="fa-solid fa-arrow-right"></i>
                     </button>
@@ -63,7 +63,7 @@
                 <p class="text-zinc-500 text-sm mb-6">Control the auction, manage the player pool, and setup categories.</p>
 
                 <div class="space-y-3 mt-auto">
-                    <input type="text" id="admin-loginid" placeholder="Login ID (leave blank if you're the super-admin)" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
+                    <input type="text" id="admin-loginid" placeholder="Login ID (optional)" title="Leave blank if you are the main admin" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
                     <input type="password" id="admin-pass" placeholder="Password" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
                     <button onclick="loginAdmin()" class="w-full bg-amber-600 hover:bg-amber-500 text-white font-bold py-3 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20">
                         Control Panel <i class="fa-solid fa-arrow-right"></i>
@@ -90,7 +90,8 @@
                 select.innerHTML = '<option value="">Select your team...</option>' + 
                     data.map(t => `<option value="${t.id}">${t.name}</option>`).join('');
             } else {
-                select.innerHTML = '<option value="">No teams setup yet</option>';
+                // Team owners sign in to the live auction only.
+                select.innerHTML = '<option value="">No auction is live right now</option>';
             }
         }).catch(err => {
             document.getElementById('team-select').innerHTML = '<option value="">Error loading teams</option>';
