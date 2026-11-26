@@ -1898,15 +1898,32 @@ const daysLeft = (purgeAfter) => {
 const AuctionChooser = ({ onOpen }) => {
     const [auctions, setAuctions] = useState(null);
     const [creating, setCreating] = useState(false);
-    const [form, setForm] = useState({ name: '', login_id: '', password: '' });
+    const [form, setForm] = useState({ name: '', login_id: '', password: '', client_id: '' });
     const [busy, setBusy] = useState(false);
     const [error, setError] = useState('');
+    // Who is choosing: the owner or the agency (every auction, and the
+    // console), or a client (their own auctions, within their events).
+    const [me, setMe] = useState(null);
+    const [clients, setClients] = useState([]);
+    const consoleUser = me && (me.role === 'admin' || me.role === 'partner');
+    const acct = me && me.account;
+    const expired = acct && acct.standing === 'expired';
+    const eventsLeft = acct ? Math.max(0, acct.auction_limit - acct.events_used) : null;
+    const canCreate = !acct || (!expired && eventsLeft > 0);
 
     const load = async () => {
         try {
             const d = await fetch('/api/auctions').then(r => r.json());
             setAuctions(d.auctions || []);
         } catch (e) { setAuctions([]); }
+        try {
+            const m = await fetch('/api/auth/me').then(r => r.json());
+            setMe(m);
+            if(m.role === 'admin' || m.role === 'partner') {
+                const c = await fetch('/api/console/accounts?kind=client').then(r => r.json());
+                setClients((c.accounts || []).filter(x => x.standing !== 'suspended'));
+            }
+        } catch (e) { /* the chooser still works without it */ }
     };
     useEffect(() => { load(); }, []);
 
@@ -1920,7 +1937,7 @@ const AuctionChooser = ({ onOpen }) => {
             });
             const d = await res.json();
             if(d.success) onOpen(d.auction, true);
-            else setError(d.error || 'Could not create the auction.');
+            else setError(d.error || d.message || 'Could not create the auction.');
         } catch (e) { setError('Could not create the auction: ' + e); }
         setBusy(false);
     };
@@ -1929,6 +1946,7 @@ const AuctionChooser = ({ onOpen }) => {
         const res = await fetch(`/api/auctions/${a.id}/open`, { method: 'POST' });
         const d = await res.json();
         if(d.success) onOpen(d.auction, a.status === 'setup');
+        else alert(d.error || d.message || 'Could not open this auction.');
     };
 
     const discard = async (a, e) => {
@@ -1943,9 +1961,28 @@ const AuctionChooser = ({ onOpen }) => {
             <div className="max-w-3xl mx-auto">
                 <div className="text-center mb-10">
                     <div className="text-5xl mb-4">🏆</div>
-                    <h1 className="fredoka text-3xl md:text-4xl font-black">Your Auctions</h1>
+                    <h1 className="fredoka text-3xl md:text-4xl font-black">{acct ? acct.name : 'Your Auctions'}</h1>
                     <p className="text-slate-400 text-sm mt-2">Every auction keeps its own players, teams and results.</p>
+                    {consoleUser && (
+                        <a href="/console" className="inline-flex items-center gap-2 mt-4 text-xs font-bold text-amber-400 hover:text-amber-300">
+                            <i className="fa-solid fa-user-shield"></i> Admin Console
+                        </a>
+                    )}
                 </div>
+
+                {acct && (
+                    <div className={`rounded-2xl border p-4 mb-6 text-sm flex flex-wrap items-center gap-x-6 gap-y-1 ${
+                        expired ? 'bg-red-500/10 border-red-500/30 text-red-200'
+                        : acct.standing === 'expiring' ? 'bg-amber-500/10 border-amber-500/30 text-amber-100'
+                        : 'bg-slate-900 border-slate-800 text-slate-300'}`}>
+                        <span><i className="fa-solid fa-calendar-check mr-2 opacity-70"></i>
+                            {expired ? 'Your access ended on ' : 'Access until '}<b>{new Date(acct.valid_until + 'T00:00:00').toLocaleDateString('en-IN', {day:'numeric', month:'short', year:'numeric'})}</b>
+                            {acct.standing === 'expiring' && ` (${acct.days_left === 0 ? 'last day' : plural(acct.days_left, 'day') + ' left'})`}
+                        </span>
+                        <span><i className="fa-solid fa-ticket mr-2 opacity-70"></i>Events used <b>{acct.events_used} of {acct.auction_limit}</b></span>
+                        {expired && <span className="w-full text-xs mt-1 opacity-90">You can still finish an auction that is live and open finished ones. To start a new one, ask for your access to be extended.</span>}
+                    </div>
+                )}
 
                 {creating ? (
                     <div className="bg-slate-900 border border-slate-800 rounded-3xl p-6 md:p-8 mb-8">
@@ -1969,6 +2006,16 @@ const AuctionChooser = ({ onOpen }) => {
                             </div>
                         </div>
                         <p className="text-[11px] text-slate-500 mb-5">A login for whoever runs this one auction. You can always open it as admin.</p>
+                        {consoleUser && clients.length > 0 && (
+                            <div className="mb-5">
+                                <label className="block text-xs font-bold text-slate-400 mb-1.5">FOR CLIENT <span className="text-slate-600 font-medium">(optional: counts as one of their events)</span></label>
+                                <select value={form.client_id} onChange={e=>setForm({...form, client_id:e.target.value})}
+                                    className="w-full bg-slate-950 border border-slate-700 p-3 rounded-2xl font-bold text-white focus:border-amber-500 outline-none transition">
+                                    <option value="">None: my own auction</option>
+                                    {clients.map(c => <option key={c.id} value={c.id}>{c.name} ({c.events_used} of {c.auction_limit} events used)</option>)}
+                                </select>
+                            </div>
+                        )}
                         {error && <div className="text-red-400 text-xs font-bold mb-4">{error}</div>}
                         <div className="flex gap-3">
                             <button onClick={create} disabled={busy}
@@ -1979,11 +2026,15 @@ const AuctionChooser = ({ onOpen }) => {
                                 className="px-5 bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold rounded-2xl transition">Cancel</button>
                         </div>
                     </div>
-                ) : (
+                ) : canCreate ? (
                     <button onClick={()=>setCreating(true)}
                         className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-black py-4 rounded-3xl transition mb-8 text-lg flex items-center justify-center gap-3">
                         <i className="fa-solid fa-plus"></i> Create New Auction
                     </button>
+                ) : !expired && (
+                    <div className="w-full border border-dashed border-slate-700 text-slate-400 text-sm text-center py-4 px-4 rounded-3xl mb-8">
+                        You have used all your events. To run another, ask for one more to be added to your login.
+                    </div>
                 )}
 
                 <h2 className="text-xs font-black text-slate-500 tracking-widest mb-3">EXISTING AUCTIONS</h2>
@@ -2007,6 +2058,7 @@ const AuctionChooser = ({ onOpen }) => {
                                             <span className={`text-[10px] font-black px-2 py-0.5 rounded-full border ${st.cls}`}>{st.label}</span>
                                         </div>
                                         <div className="text-[11px] text-slate-500 mt-1">
+                                            {a.client_name ? `${a.client_name} · ` : ''}
                                             {a.created_at ? a.created_at.slice(0, 10) : ''}
                                             {a.players ? ` · ${plural(a.players, 'player')}` : ''}
                                             {a.teams ? ` · ${a.teams} teams` : ''}
@@ -2601,7 +2653,7 @@ function App() {
     const undoLast = oneAtATime('undo', async () => { SFX.undo(); const r=await fetch('/api/undo',{method:'POST'}); const d=await r.json(); if(d.success){alert(`↩️ Undid: ${d.player_name}`);loadData();}else alert(d.error||'Nothing to undo'); });
     
     const wipeAllAndRestart = async () => {
-        const pwd = prompt('⚠️ START NEW AUCTION\n\nThis will permanently wipe ALL players, teams, and settings.\n\nEnter wipe password to confirm:');
+        const pwd = prompt('⚠️ START NEW AUCTION\n\nThis will permanently wipe ALL players, teams, and settings.\n\nEnter the wipe password (or your own login password) to confirm:');
         if(pwd === null) return;
         const res = await fetch('/api/setup/restart',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({wipe_all:true, password:pwd})});
         const json = await res.json();
@@ -2613,7 +2665,7 @@ function App() {
     };
 
     const resetAuction = async () => {
-        const pwd = prompt('⚠️ RESET ALL SALES\n\nEvery sale is undone, every purse refilled, and every player goes back to the pool.\n\nEnter the wipe password to confirm:');
+        const pwd = prompt('⚠️ RESET ALL SALES\n\nEvery sale is undone, every purse refilled, and every player goes back to the pool.\n\nEnter the wipe password (or your own login password) to confirm:');
         if (pwd === null) return;
         const r = await fetch('/api/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: pwd }) });
         const d = await r.json().catch(() => ({}));
@@ -2761,7 +2813,7 @@ function App() {
                             {divider:true},
                             {icon:'fa-rotate-left', label:'Reset All Sales', danger:true, onClick:resetAuction},
                             {icon:'fa-power-off', label:'Start Over (Wipe All)', danger:true, onClick:wipeAllAndRestart},
-                            ...(myRole === 'admin' ? [{icon:'fa-arrow-left-long', label:'Switch Auction', onClick:switchAuction}] : []),
+                            ...(['admin', 'partner', 'client'].includes(myRole) ? [{icon:'fa-arrow-left-long', label:'Switch Auction', onClick:switchAuction}] : []),
                             {icon:'fa-right-from-bracket', label:'Logout', danger:true, onClick:()=>window.location.href='/logout'},
                         ]} />
 

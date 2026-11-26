@@ -149,7 +149,9 @@ def auction_sheets_webhook(conn):
 # DB connection so it never blocks or breaks the actual auction action, and
 # a failure here is only logged, never surfaced to the user.
 def excel_backup_path(auction_id):
-    return os.path.join(BASE_DIR, 'auction_backup_%s.xlsx' % auction_id)
+    # Tests on a data folder of their own keep their backups there too.
+    folder = DATA_DIR if os.environ.get('AUCTION_DATA_DIR') else BASE_DIR
+    return os.path.join(folder, 'auction_backup_%s.xlsx' % auction_id)
 
 def archive_excel_backup(auction_id, reason='archive'):
     """Preserve the current backup under a timestamped name before a reset or
@@ -254,7 +256,8 @@ os.makedirs(UPLOAD_FOLDER, exist_ok=True)
 #
 # A small registry — the auctions table — lives outside that isolation and
 # holds the list of auctions, their credentials and their lifecycle status.
-DATA_DIR = os.path.join(BASE_DIR, 'data')
+# AUCTION_DATA_DIR lets the tests run on an empty data folder of their own.
+DATA_DIR = os.environ.get('AUCTION_DATA_DIR') or os.path.join(BASE_DIR, 'data')
 os.makedirs(DATA_DIR, exist_ok=True)
 REGISTRY_DB = os.path.join(DATA_DIR, 'registry.db')
 
@@ -1155,6 +1158,35 @@ def init_registry():
     tbl = 'public.auctions' if USE_PG else 'auctions'
     c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_auctions_one_live "
               "ON %s (status) WHERE status = 'live'" % tbl)
+
+    # The client an auction was sold to (accounts.id); empty for the owner's
+    # and the agency's own auctions.
+    if USE_PG:
+        c.execute('ALTER TABLE public.auctions ADD COLUMN IF NOT EXISTS client_id INTEGER')
+    elif 'client_id' not in [r[1] for r in c.execute('PRAGMA table_info(auctions)').fetchall()]:
+        c.execute('ALTER TABLE auctions ADD COLUMN client_id INTEGER')
+
+    # Who may sign in besides the owner: the agency's staff ('partner') and
+    # its clients ('client'), plus what each client has paid, and a record of
+    # every change made from the admin console.
+    key = 'SERIAL PRIMARY KEY' if USE_PG else 'INTEGER PRIMARY KEY AUTOINCREMENT'
+    pre = 'public.' if USE_PG else ''
+    c.execute("""CREATE TABLE IF NOT EXISTS %saccounts (
+        id %s, kind TEXT NOT NULL, name TEXT NOT NULL,
+        login_id TEXT, password_hash TEXT,
+        contact TEXT, phone TEXT, email TEXT, notes TEXT,
+        status TEXT NOT NULL DEFAULT 'active',
+        valid_until TEXT, auction_limit INTEGER DEFAULT 1, retention_days INTEGER DEFAULT 10,
+        session_version INTEGER NOT NULL DEFAULT 1,
+        created_by TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        last_login_at TIMESTAMP)""" % (pre, key))
+    c.execute("""CREATE TABLE IF NOT EXISTS %spayments (
+        id %s, account_id INTEGER NOT NULL, amount INTEGER NOT NULL,
+        paid_on TEXT NOT NULL, note TEXT, recorded_by TEXT,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""" % (pre, key))
+    c.execute("""CREATE TABLE IF NOT EXISTS %saudit_log (
+        id %s, at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        actor TEXT, action TEXT, detail TEXT)""" % (pre, key))
     conn.commit()
     conn.close()
 
@@ -1352,6 +1384,12 @@ ROUTE_POLICY = {
     'list_auctions': 'admin', 'create_auction': 'admin', 'open_auction': 'admin',
     'delete_auction': 'admin', 'go_live_auction': 'admin', 'end_auction': 'admin',
     'reopen_auction': 'admin',
+    # The admin console: the owner and the agency's staff only (require_console).
+    'console_view': 'admin', 'list_accounts': 'admin', 'create_account': 'admin',
+    'update_account': 'admin', 'reset_account_password': 'admin', 'set_account_status': 'admin',
+    'delete_account': 'admin', 'suspend_all_partners': 'admin',
+    'list_payments': 'admin', 'add_payment': 'admin', 'delete_payment': 'admin',
+    'list_activity': 'admin',
     'save_config': 'admin', 'restart_setup': 'admin', 'reset_auction': 'admin',
     'add_team': 'admin', 'edit_team': 'admin',
     'add_player': 'admin', 'edit_player': 'admin', 'upload_photo': 'admin',
@@ -1366,11 +1404,16 @@ ROUTE_POLICY = {
     'upload_banner': 'admin', 'upload_org_logo': 'admin', 'upload_sponsor_logo': 'admin', 'upload_team_logo': 'admin',
 }
 
-# 'auctioneer' (a per-auction login) ranks equal to 'admin' for anything
-# scoped to their own bound auction — selling, editing, ending it. What still
-# separates them from the super-admin is require_admin() below, used only by
-# the handful of routes that manage the registry itself.
-_ROLE_RANK = {'viewer': 1, 'team': 2, 'auctioneer': 3, 'admin': 3}
+# Everyone who runs auctions ranks equal to 'admin' for anything scoped to the
+# auction they have open — selling, editing, ending it:
+#   'admin'       the owner (ADMIN_PASSWORD): everything
+#   'partner'     the agency's staff: every client and auction, the console
+#   'client'      a customer's own login: only their own auctions
+#   'auctioneer'  one auction's own login, bound to it
+# What separates them is require_registry(), require_console() and
+# require_owner() below, and enforce_account_standing().
+_ROLE_RANK = {'viewer': 1, 'team': 2, 'auctioneer': 3, 'client': 3, 'partner': 3, 'admin': 3}
+RUNS_AUCTIONS = ('admin', 'partner', 'client', 'auctioneer')
 
 
 def _assert_every_route_classified():
@@ -1435,6 +1478,9 @@ AUCTION_FREE_ENDPOINTS = {
     'admin_dashboard',
     'list_auctions', 'create_auction', 'open_auction', 'delete_auction',
     'list_presets',
+    'console_view', 'list_accounts', 'create_account', 'update_account', 'reset_account_password',
+    'set_account_status', 'delete_account', 'suspend_all_partners',
+    'list_payments', 'add_payment', 'delete_payment', 'list_activity',
     # A cards link names its own auction (bind_cards_link).
     'cards_view', 'cards_card_view', 'get_cards', 'get_cards_card',
     'service_worker',
@@ -1700,31 +1746,265 @@ def _auction_summary(row):
         'purge_after': str(row.get('purge_after') or ''),
         'logo_url': row.get('logo_url') or '',
         'login_id': row.get('login_id') or '',
+        'client_id': row.get('client_id'),
         'players': report.get('player_count'),
         'teams': report.get('team_count'),
         'cards_path': cards_path(row['id']),
         'registration_path': registration_path(row['id']),
     }
 
-def require_admin():
-    """None when the caller is the super-admin, otherwise a 401 response."""
-    if session.get('role') == 'admin':
+# ─── Accounts: the agency's staff and its clients ────────────────────────────
+# The owner signs in with ADMIN_PASSWORD and can never be locked out. Everyone
+# else who runs auctions has a row in the accounts table:
+#   partner  the agency's staff: the admin console, every client, payment and
+#            auction. Made, suspended and deleted by the owner only.
+#   client   a customer, sold events by the agency. Sees only their own
+#            auctions, may create up to auction_limit of them, and may sign in
+#            until valid_until (that whole day, Indian time). After that, an
+#            auction already live can still be finished and finished ones
+#            read, but nothing new is started.
+# A password is shown once, when it is made, and kept only as a hash. Making a
+# new one, suspending or deleting the account bumps session_version, which
+# signs out every browser still holding the old sign-in.
+
+CONSOLE_ROLES = ('admin', 'partner')
+REGISTRY_ROLES = ('admin', 'partner', 'client')
+IST = datetime.timedelta(hours=5, minutes=30)
+LOGIN_ID_RE = re.compile(r'^[A-Za-z0-9._-]{3,40}$')
+ACCOUNT_CACHE_SECONDS = 30
+
+
+def _tbl(name):
+    return ('public.' if USE_PG else '') + name
+
+
+def now_local():
+    """Now in India, where the events are, whatever the server's own clock."""
+    return datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None) + IST
+
+
+def today_local():
+    return now_local().date()
+
+
+def _as_date(text):
+    try:
+        return datetime.date.fromisoformat(str(text or '')[:10])
+    except ValueError:
+        return None
+
+
+def _insert(table, fields):
+    """Insert one row into a registry table; returns its id."""
+    conn = get_registry_db()
+    cols = ', '.join(fields)
+    marks = ', '.join('?' for _ in fields)
+    if USE_PG:
+        cur = conn.execute('INSERT INTO %s (%s) VALUES (%s) RETURNING id' % (_tbl(table), cols, marks),
+                           tuple(fields.values()))
+        new_id = cur.fetchone()['id']
+    else:
+        cur = conn.cursor()
+        cur.execute('INSERT INTO %s (%s) VALUES (%s)' % (_tbl(table), cols, marks), tuple(fields.values()))
+        new_id = cur.lastrowid
+    conn.commit()
+    return new_id
+
+
+_account_cache = {}
+
+
+def account_row(account_id):
+    """One account, cached briefly: every request from a signed-in client or
+    partner checks its account. Every change clears the cache
+    (account_changed), and the app runs as one process (Procfile), so a
+    suspension applies to the very next request."""
+    if not account_id:
+        return None
+    now = time.monotonic()
+    hit = _account_cache.get(account_id)
+    if hit and now - hit[0] < ACCOUNT_CACHE_SECONDS:
+        return hit[1]
+    row = get_registry_db().execute('SELECT * FROM %s WHERE id = ?' % _tbl('accounts'),
+                                    (account_id,)).fetchone()
+    row = dict(row) if row else None
+    _account_cache[account_id] = (now, row)
+    return row
+
+
+def account_changed():
+    _account_cache.clear()
+
+
+def account_by_login(login_id):
+    row = get_registry_db().execute("SELECT * FROM %s WHERE LOWER(login_id) = ? AND status != 'deleted'"
+                                    % _tbl('accounts'), (login_id.lower(),)).fetchone()
+    return dict(row) if row else None
+
+
+def login_id_taken(login_id, except_account=None):
+    """Login IDs are one namespace, case-insensitive, across accounts and the
+    per-auction logins: the sign-in form has one Login ID box for both."""
+    reg = get_registry_db()
+    low = login_id.lower()
+    for r in reg.execute("SELECT id FROM %s WHERE LOWER(login_id) = ? AND status != 'deleted'"
+                         % _tbl('accounts'), (low,)).fetchall():
+        if dict(r)['id'] != except_account:
+            return True
+    return reg.execute('SELECT id FROM %s WHERE LOWER(login_id) = ?' % _registry_table(),
+                       (low,)).fetchone() is not None
+
+
+def client_standing(acct):
+    """('active' | 'expiring' | 'expired' | 'suspended', days left or None).
+    'expiring' is the last week, so the agency can follow up."""
+    if acct.get('status') == 'suspended':
+        return 'suspended', None
+    end = _as_date(acct.get('valid_until'))
+    if end is None:
+        return 'active', None
+    left = (end - today_local()).days
+    if left < 0:
+        return 'expired', left
+    return ('expiring' if left <= 7 else 'active'), left
+
+
+def events_used(account_id):
+    row = get_registry_db().execute('SELECT COUNT(*) AS n FROM %s WHERE client_id = ?' % _registry_table(),
+                                    (account_id,)).fetchone()
+    return int(dict(row)['n'])
+
+
+def new_password():
+    """Twelve letters and digits in three groups, without look-alikes (0/o,
+    1/l): easy to read out or type from a WhatsApp message."""
+    alphabet = 'abcdefghjkmnpqrstuvwxyz23456789'
+    return '-'.join(''.join(secrets.choice(alphabet) for _ in range(4)) for _ in range(3))
+
+
+def actor_name():
+    return 'Owner' if session.get('role') == 'admin' else (session.get('user') or session.get('role') or '?')
+
+
+def audit(action, detail=''):
+    """One line in the activity log the owner and the agency both read. Never
+    stops the change it records."""
+    try:
+        reg = get_registry_db()
+        reg.execute('INSERT INTO %s (at, actor, action, detail) VALUES (?, ?, ?, ?)' % _tbl('audit_log'),
+                    (now_local(), actor_name(), action, (detail or '')[:500]))
+        reg.commit()
+    except Exception as e:
+        print('[audit] could not record %r: %s' % (action, e), flush=True)
+
+
+def _signed_out(message):
+    session.clear()
+    if request.path.startswith('/api/'):
+        return jsonify({'error': 'login_required', 'message': message}), 401
+    return redirect('/login')
+
+
+def _expired_message(acct):
+    return ('Your access ended on %s. You can still finish an auction that is live, and open '
+            'finished ones. To start a new one, ask for your access to be extended.'
+            % _as_date(acct.get('valid_until')).strftime('%d %b %Y'))
+
+
+# What a client whose access has ended may still do, besides working in an
+# auction that is live or finished: see their list of auctions, and open one.
+_EXPIRED_CLIENT_OK = {'logout', 'auth_me', 'admin_dashboard', 'list_auctions', 'open_auction'}
+
+
+@app.before_request
+def enforce_account_standing():
+    """Partners, clients, and the per-auction logins of a client's auctions are
+    checked on every request, so suspending or deleting a login, making it a
+    new password, or its access ending, applies at once rather than when the
+    browser's session runs out."""
+    endpoint = request.endpoint
+    role = session.get('role')
+    if endpoint is None or ROUTE_POLICY.get(endpoint) == 'public' or \
+            role not in ('partner', 'client', 'auctioneer'):
+        return None
+    auction = g.get('auction')
+
+    if role == 'auctioneer':
+        if auction is None and session.get('auction_id'):
+            row = auction_row(session['auction_id'])
+            auction = dict(row) if row else None
+        if not auction or not auction.get('client_id'):
+            return None
+        client = account_row(auction['client_id'])
+        if client is None or client['status'] != 'active':
+            return _signed_out('This event\'s login has been suspended. Contact the team that gave it to you.')
+        if client_standing(client)[0] == 'expired' and auction['status'] == 'setup':
+            return jsonify({'error': 'access_expired', 'message': _expired_message(client)}), 403
+        return None
+
+    acct = account_row(session.get('account_id'))
+    if acct is None or acct['status'] != 'active' or acct['session_version'] != session.get('sv'):
+        return _signed_out('Your login was changed or suspended. Sign in again, or contact the team that gave it to you.')
+    if role == 'client':
+        if auction is not None and auction.get('client_id') != acct['id']:
+            session.pop('auction_id', None)
+            return jsonify({'error': 'forbidden', 'message': 'That auction belongs to another account.'}), 403
+        if client_standing(acct)[0] == 'expired' and endpoint not in _EXPIRED_CLIENT_OK and not (
+                auction and auction['status'] in ('live', 'ended', 'purged') and endpoint != 'reopen_auction'):
+            return jsonify({'error': 'access_expired', 'message': _expired_message(acct)}), 403
+    return None
+
+
+def require_registry():
+    """None for whoever may use the auction chooser: the owner, the agency's
+    staff, and clients (who see only their own auctions)."""
+    if session.get('role') in REGISTRY_ROLES:
         return None
     return jsonify({'error': 'admin_required'}), 401
+
+
+def require_console():
+    """None for the owner and the agency's staff."""
+    if session.get('role') in CONSOLE_ROLES:
+        return None
+    return jsonify({'error': 'admin_required', 'message': 'Only the admin console may do this.'}), 403
+
+
+def require_owner():
+    if session.get('role') == 'admin':
+        return None
+    return jsonify({'error': 'owner_required', 'message': 'Only the owner may do this.'}), 403
 
 
 def require_admin_or_auctioneer():
-    """None for the super-admin or for the auctioneer signed into this one
-    auction. Used by the lifecycle actions (go live, end, reopen) an
-    auctioneer needs for their own event, unlike registry management."""
-    if session.get('role') in ('admin', 'auctioneer'):
+    """None for anyone running the auction that is open. Used by the lifecycle
+    actions (go live, end, reopen) an auctioneer needs for their own event,
+    unlike registry management."""
+    if session.get('role') in RUNS_AUCTIONS:
         return None
     return jsonify({'error': 'admin_required'}), 401
+
+
+def _own_auction(row):
+    """A client may only touch their own auctions."""
+    return session.get('role') != 'client' or dict(row).get('client_id') == session.get('account_id')
+
+
+def _client_names():
+    rows = get_registry_db().execute("SELECT id, name FROM %s WHERE kind = 'client'" % _tbl('accounts')).fetchall()
+    return {dict(r)['id']: dict(r)['name'] for r in rows}
+
+
+def _live_elsewhere_message(other):
+    """The auction already live, named only to those who may see every auction."""
+    if session.get('role') in CONSOLE_ROLES:
+        return 'End "%s" before taking another auction live.' % other['name']
+    return 'Another event is live on the system right now. Try again once it has ended.'
 
 
 @app.route('/api/auctions', methods=['GET'])
 def list_auctions():
-    guard = require_admin()
+    guard = require_registry()
     if guard: return guard
     # Retention runs here rather than on a timer: a hosted instance idles, so a
     # scheduled sweep would fire unpredictably. The chooser is opened every time
@@ -1732,13 +2012,23 @@ def list_auctions():
     # parts.
     purge_expired()
     conn = get_registry_db()
-    rows = conn.execute('SELECT * FROM %s ORDER BY id DESC' % _registry_table()).fetchall()
-    return jsonify({'auctions': [_auction_summary(r) for r in rows]})
+    if session.get('role') == 'client':
+        rows = conn.execute('SELECT * FROM %s WHERE client_id = ? ORDER BY id DESC' % _registry_table(),
+                            (session.get('account_id'),)).fetchall()
+    else:
+        rows = conn.execute('SELECT * FROM %s ORDER BY id DESC' % _registry_table()).fetchall()
+    names = _client_names() if session.get('role') in CONSOLE_ROLES else {}
+    out = []
+    for r in rows:
+        summary = _auction_summary(r)
+        summary['client_name'] = names.get(summary['client_id'], '')
+        out.append(summary)
+    return jsonify({'auctions': out})
 
 
 @app.route('/api/auctions', methods=['POST'])
 def create_auction():
-    guard = require_admin()
+    guard = require_registry()
     if guard: return guard
     data = request.json or {}
     name = (data.get('name') or '').strip()
@@ -1750,32 +2040,34 @@ def create_auction():
         return jsonify({'error': 'Give both a login ID and a password for this auction, '
                                  'or leave both blank.'}), 400
 
+    # Whose event this is. A client's own; the console may make one for a
+    # client too. Either way it is one of the events the client bought.
+    client = None
+    if session.get('role') == 'client':
+        client = account_row(session.get('account_id'))
+        if client_standing(client)[0] == 'expired':
+            return jsonify({'error': _expired_message(client)}), 403
+    elif data.get('client_id'):
+        client = account_row(int(data['client_id']))
+        if client is None or client['kind'] != 'client' or client['status'] == 'deleted':
+            return jsonify({'error': 'That client was not found.'}), 400
+    if client is not None and events_used(client['id']) >= int(client.get('auction_limit') or 0):
+        if session.get('role') == 'client':
+            return jsonify({'error': 'You have used all %d of your events. To run another, ask for one '
+                                     'more to be added to your login.' % int(client.get('auction_limit') or 0)}), 403
+        return jsonify({'error': '%s has used all %d events allowed. Raise "Events allowed" in the '
+                                 'console first.' % (client['name'], int(client.get('auction_limit') or 0))}), 400
+
     conn = get_registry_db()
     tbl = _registry_table()
-    if login_id:
-        # Case-insensitive: two auctions sharing a login id (even by
-        # capitalisation) would make login ambiguous.
-        existing = conn.execute('SELECT login_id FROM %s WHERE login_id IS NOT NULL '
-                                'AND login_id != %s' % (tbl, "''")).fetchall()
-        if any((dict(r)['login_id'] or '').lower() == login_id.lower() for r in existing):
-            return jsonify({'error': 'That login ID is already used by another auction. '
-                                     'Pick a different one.'}), 400
+    if login_id and login_id_taken(login_id):
+        return jsonify({'error': 'That login ID is already in use. Pick a different one.'}), 400
 
     from werkzeug.security import generate_password_hash
     pw_hash = generate_password_hash(password) if password else ''
-    if USE_PG:
-        cur = conn.execute(
-            'INSERT INTO %s (name, slug, login_id, password_hash, status) '
-            'VALUES (?, ?, ?, ?, ?) RETURNING id' % tbl,
-            (name, _slugify(name), login_id, pw_hash, 'setup'))
-        auction_id = cur.fetchone()['id']
-    else:
-        cur = conn.cursor()
-        cur.execute('INSERT INTO %s (name, slug, login_id, password_hash, status) '
-                    'VALUES (?, ?, ?, ?, ?)' % tbl,
-                    (name, _slugify(name), login_id, pw_hash, 'setup'))
-        auction_id = cur.lastrowid
-    conn.commit()
+    auction_id = _insert('auctions', {'name': name, 'slug': _slugify(name), 'login_id': login_id,
+                                      'password_hash': pw_hash, 'status': 'setup',
+                                      'client_id': client['id'] if client else None})
 
     # Synchronous, so a schema failure surfaces here and not halfway through
     # the setup wizard.
@@ -1791,17 +2083,25 @@ def create_auction():
     conn2.commit()
     conn2.close()
 
+    audit('Created auction', name + (' for %s' % client['name'] if client and session.get('role') != 'client' else ''))
     session['auction_id'] = auction_id
     return jsonify({'success': True, 'auction': _auction_summary(auction_row(auction_id))})
 
 
 @app.route('/api/auctions/<int:auction_id>/open', methods=['POST'])
 def open_auction(auction_id):
-    guard = require_admin()
+    guard = require_registry()
     if guard: return guard
     row = auction_row(auction_id)
-    if row is None:
+    if row is None or not _own_auction(row):
         return jsonify({'error': 'Auction not found'}), 404
+    row = dict(row)
+    if session.get('role') == 'client' and row['status'] == 'setup':
+        client = account_row(session.get('account_id'))
+        if client_standing(client)[0] == 'expired':
+            return jsonify({'error': _expired_message(client)}), 403
+    if session.get('role') in CONSOLE_ROLES and row.get('client_id'):
+        audit('Opened a client\'s auction', '%s (%s)' % (row['name'], _client_names().get(row['client_id'], '?')))
     session['auction_id'] = auction_id
     return jsonify({'success': True, 'auction': _auction_summary(row)})
 
@@ -1810,10 +2110,10 @@ def open_auction(auction_id):
 def delete_auction(auction_id):
     """Discard an auction that was never finished. Ended auctions are kept
     until the retention sweep removes them."""
-    guard = require_admin()
+    guard = require_registry()
     if guard: return guard
     row = auction_row(auction_id)
-    if row is None:
+    if row is None or not _own_auction(row):
         return jsonify({'error': 'Auction not found'}), 404
     if row['status'] != 'setup':
         return jsonify({'error': 'Only an auction still in setup can be deleted.'}), 400
@@ -1821,9 +2121,305 @@ def delete_auction(auction_id):
     conn = get_registry_db()
     conn.execute('DELETE FROM %s WHERE id = ?' % _registry_table(), (auction_id,))
     conn.commit()
+    audit('Deleted auction', row['name'])
     if session.get('auction_id') == auction_id:
         session.pop('auction_id', None)
     return jsonify({'success': True})
+
+
+# ─── The admin console's API ─────────────────────────────────────────────────
+
+@app.route('/console')
+def console_view():
+    if session.get('role') not in CONSOLE_ROLES:
+        return redirect('/login')
+    return render_template('console.html')
+
+
+def _account_out(acct):
+    out = {k: acct.get(k) for k in ('id', 'kind', 'name', 'login_id', 'contact', 'phone', 'email', 'notes',
+                                    'status', 'valid_until', 'auction_limit', 'retention_days', 'created_by')}
+    out['created_at'] = str(acct.get('created_at') or '')
+    out['last_login_at'] = str(acct.get('last_login_at') or '')
+    if acct['kind'] == 'client':
+        out['standing'], out['days_left'] = client_standing(acct)
+    return out
+
+
+def _account_fields(data, kind, account_id=None):
+    """The editable fields of an account from a console form, checked.
+    Returns (fields, None) or (None, error message)."""
+    def text(key, limit):
+        return str(data.get(key) or '').strip()[:limit]
+    f = {'name': text('name', 80), 'login_id': text('login_id', 40), 'phone': text('phone', 30),
+         'email': text('email', 120), 'notes': text('notes', 1000)}
+    if not f['name']:
+        return None, 'Give a name.'
+    if not LOGIN_ID_RE.match(f['login_id']):
+        return None, 'The login ID needs 3 to 40 letters, numbers, dots, dashes or underscores, and no spaces.'
+    if login_id_taken(f['login_id'], except_account=account_id):
+        return None, 'That login ID is already in use. Pick a different one.'
+    if kind == 'client':
+        f['contact'] = text('contact', 80)
+        end = _as_date(data.get('valid_until'))
+        if end is None:
+            return None, 'Give the last day this client may sign in.'
+        f['valid_until'] = end.isoformat()
+        try:
+            f['auction_limit'] = int(data.get('auction_limit'))
+            f['retention_days'] = int(data.get('retention_days') or RETENTION_DAYS)
+        except (TypeError, ValueError):
+            return None, 'Events allowed and days to keep data must be whole numbers.'
+        if not 0 <= f['auction_limit'] <= 999:
+            return None, 'Events allowed must be between 0 and 999.'
+        if not 1 <= f['retention_days'] <= 365:
+            return None, 'Days to keep data must be between 1 and 365.'
+    return f, None
+
+
+def _editable_account(account_id):
+    """(account, None) when the caller may change it, else (None, response).
+    Agency logins are the owner's to manage."""
+    acct = account_row(account_id)
+    if acct is None or acct['status'] == 'deleted':
+        return None, (jsonify({'error': 'Account not found'}), 404)
+    if acct['kind'] == 'partner' and session.get('role') != 'admin':
+        return None, require_owner()
+    return acct, None
+
+
+def _update_account(account_id, fields):
+    sets = ', '.join('%s = ?' % k for k in fields)
+    reg = get_registry_db()
+    reg.execute('UPDATE %s SET %s WHERE id = ?' % (_tbl('accounts'), sets), tuple(fields.values()) + (account_id,))
+    reg.commit()
+    account_changed()
+
+
+_KIND_LABEL = {'client': 'client', 'partner': 'agency login'}
+
+
+@app.route('/api/console/accounts', methods=['GET'])
+def list_accounts():
+    guard = require_console()
+    if guard: return guard
+    kind = request.args.get('kind', 'client')
+    if kind == 'partner':
+        guard = require_owner()
+        if guard: return guard
+    elif kind != 'client':
+        return jsonify({'error': 'Unknown kind'}), 400
+    reg = get_registry_db()
+    rows = [dict(r) for r in reg.execute("SELECT * FROM %s WHERE kind = ? AND status != 'deleted' ORDER BY name"
+                                         % _tbl('accounts'), (kind,)).fetchall()]
+    out = [_account_out(r) for r in rows]
+    if kind == 'client':
+        used = {dict(r)['client_id']: int(dict(r)['n']) for r in reg.execute(
+            'SELECT client_id, COUNT(*) AS n FROM %s WHERE client_id IS NOT NULL GROUP BY client_id'
+            % _registry_table()).fetchall()}
+        paid = {dict(r)['account_id']: int(dict(r)['total'] or 0) for r in reg.execute(
+            'SELECT account_id, SUM(amount) AS total FROM %s GROUP BY account_id' % _tbl('payments')).fetchall()}
+        for o in out:
+            o['events_used'] = used.get(o['id'], 0)
+            o['total_paid'] = paid.get(o['id'], 0)
+    return jsonify({'accounts': out})
+
+
+@app.route('/api/console/accounts', methods=['POST'])
+def create_account():
+    guard = require_console()
+    if guard: return guard
+    data = request.json or {}
+    kind = data.get('kind')
+    if kind not in ('client', 'partner'):
+        return jsonify({'error': 'Unknown kind'}), 400
+    if kind == 'partner':
+        guard = require_owner()
+        if guard: return guard
+    fields, error = _account_fields(data, kind)
+    if error:
+        return jsonify({'error': error}), 400
+    amount = 0
+    if kind == 'client' and str(data.get('amount') or '').strip():
+        try:
+            amount = int(float(data['amount']))
+        except (TypeError, ValueError):
+            return jsonify({'error': 'The amount received must be a number.'}), 400
+        if not 0 <= amount <= 100000000:
+            return jsonify({'error': 'The amount received is out of range.'}), 400
+    from werkzeug.security import generate_password_hash
+    password = new_password()
+    fields.update(kind=kind, password_hash=generate_password_hash(password), status='active',
+                  session_version=1, created_by=actor_name(), created_at=now_local())
+    account_id = _insert('accounts', fields)
+    if amount:
+        _insert('payments', {'account_id': account_id, 'amount': amount, 'paid_on': today_local().isoformat(),
+                             'note': 'When the login was made', 'recorded_by': actor_name(),
+                             'created_at': now_local()})
+    account_changed()
+    audit('Created %s' % _KIND_LABEL[kind], '%s (%s)%s' % (
+        fields['name'], fields['login_id'],
+        ', valid until %s, %d event(s)' % (fields['valid_until'], fields['auction_limit']) if kind == 'client' else ''))
+    if amount:
+        audit('Recorded payment', '₹%s from %s' % (format(amount, ','), fields['name']))
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id)), 'password': password})
+
+
+@app.route('/api/console/accounts/<int:account_id>', methods=['POST'])
+def update_account(account_id):
+    guard = require_console()
+    if guard: return guard
+    acct, refused = _editable_account(account_id)
+    if refused: return refused
+    fields, error = _account_fields(request.json or {}, acct['kind'], account_id)
+    if error:
+        return jsonify({'error': error}), 400
+    labels = {'valid_until': 'valid until', 'auction_limit': 'events allowed', 'retention_days': 'data kept (days)',
+              'login_id': 'login ID', 'name': 'name'}
+    changes = ['%s %s → %s' % (labels[k], acct.get(k), v) for k, v in fields.items()
+               if k in labels and str(acct.get(k) or '') != str(v or '')]
+    others = [k for k in fields if k not in labels and str(acct.get(k) or '') != str(fields[k] or '')]
+    _update_account(account_id, fields)
+    if changes or others:
+        audit('Updated %s' % _KIND_LABEL[acct['kind']],
+              '%s: %s' % (acct['name'], ', '.join(changes + (['contact details'] if others else []))))
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id))})
+
+
+@app.route('/api/console/accounts/<int:account_id>/password', methods=['POST'])
+def reset_account_password(account_id):
+    guard = require_console()
+    if guard: return guard
+    acct, refused = _editable_account(account_id)
+    if refused: return refused
+    from werkzeug.security import generate_password_hash
+    password = new_password()
+    _update_account(account_id, {'password_hash': generate_password_hash(password),
+                                 'session_version': int(acct['session_version']) + 1})
+    audit('Made a new password', acct['name'])
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id)), 'password': password})
+
+
+@app.route('/api/console/accounts/<int:account_id>/status', methods=['POST'])
+def set_account_status(account_id):
+    guard = require_console()
+    if guard: return guard
+    acct, refused = _editable_account(account_id)
+    if refused: return refused
+    status = (request.json or {}).get('status')
+    if status not in ('active', 'suspended'):
+        return jsonify({'error': 'Unknown status'}), 400
+    if status != acct['status']:
+        fields = {'status': status}
+        if status == 'suspended':
+            fields['session_version'] = int(acct['session_version']) + 1
+        _update_account(account_id, fields)
+        audit('Suspended' if status == 'suspended' else 'Reactivated', acct['name'])
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id))})
+
+
+@app.route('/api/console/accounts/<int:account_id>', methods=['DELETE'])
+def delete_account(account_id):
+    """The login stops working for good, and its login ID is free again. The
+    row stays, so payments and finished auctions still show whose they were."""
+    guard = require_console()
+    if guard: return guard
+    acct, refused = _editable_account(account_id)
+    if refused: return refused
+    if acct['kind'] == 'client' and get_registry_db().execute(
+            "SELECT id FROM %s WHERE client_id = ? AND status = 'live'" % _registry_table(),
+            (account_id,)).fetchone():
+        return jsonify({'error': '%s has an auction live right now. End it first.' % acct['name']}), 400
+    _update_account(account_id, {'status': 'deleted', 'login_id': None, 'password_hash': '',
+                                 'session_version': int(acct['session_version']) + 1})
+    audit('Deleted %s' % _KIND_LABEL[acct['kind']], '%s (%s)' % (acct['name'], acct['login_id']))
+    return jsonify({'success': True})
+
+
+@app.route('/api/console/partners/suspend_all', methods=['POST'])
+def suspend_all_partners():
+    """The owner's safety switch: every agency login signed out and stopped at
+    once. Clients keep working."""
+    guard = require_owner()
+    if guard: return guard
+    reg = get_registry_db()
+    n = len(reg.execute("SELECT id FROM %s WHERE kind = 'partner' AND status = 'active'" % _tbl('accounts')).fetchall())
+    reg.execute("UPDATE %s SET status = 'suspended', session_version = session_version + 1 "
+                "WHERE kind = 'partner' AND status = 'active'" % _tbl('accounts'))
+    reg.commit()
+    account_changed()
+    audit('Suspended every agency login', '%d login(s)' % n)
+    return jsonify({'success': True, 'suspended': n})
+
+
+@app.route('/api/console/payments', methods=['GET'])
+def list_payments():
+    guard = require_console()
+    if guard: return guard
+    reg = get_registry_db()
+    names = {dict(r)['id']: dict(r)['name'] for r in reg.execute('SELECT id, name FROM %s' % _tbl('accounts')).fetchall()}
+    rows = [dict(r) for r in reg.execute('SELECT * FROM %s ORDER BY paid_on DESC, id DESC' % _tbl('payments')).fetchall()]
+    payments = [{'id': r['id'], 'account_id': r['account_id'], 'client_name': names.get(r['account_id'], '?'),
+                 'amount': int(r['amount']), 'paid_on': str(r['paid_on'])[:10], 'note': r.get('note') or '',
+                 'recorded_by': r.get('recorded_by') or ''} for r in rows]
+    month = today_local().isoformat()[:7]
+    by_month = {}
+    for p in payments:
+        by_month[p['paid_on'][:7]] = by_month.get(p['paid_on'][:7], 0) + p['amount']
+    totals = {'total': sum(p['amount'] for p in payments), 'this_month': by_month.get(month, 0),
+              'by_month': [{'month': m, 'amount': a} for m, a in sorted(by_month.items(), reverse=True)]}
+    return jsonify({'payments': payments, 'totals': totals})
+
+
+@app.route('/api/console/payments', methods=['POST'])
+def add_payment():
+    guard = require_console()
+    if guard: return guard
+    data = request.json or {}
+    try:
+        acct = account_row(int(data.get('account_id')))
+    except (TypeError, ValueError):
+        acct = None
+    if acct is None or acct['kind'] != 'client' or acct['status'] == 'deleted':
+        return jsonify({'error': 'Choose the client who paid.'}), 400
+    try:
+        amount = int(float(data.get('amount')))
+    except (TypeError, ValueError):
+        return jsonify({'error': 'Give the amount received.'}), 400
+    if not 1 <= amount <= 100000000:
+        return jsonify({'error': 'The amount must be at least ₹1.'}), 400
+    paid_on = _as_date(data.get('paid_on')) or today_local()
+    note = str(data.get('note') or '').strip()[:200]
+    _insert('payments', {'account_id': acct['id'], 'amount': amount, 'paid_on': paid_on.isoformat(),
+                         'note': note, 'recorded_by': actor_name(), 'created_at': now_local()})
+    audit('Recorded payment', '₹%s from %s, received %s' % (format(amount, ','), acct['name'], paid_on.isoformat()))
+    return jsonify({'success': True})
+
+
+@app.route('/api/console/payments/<int:payment_id>', methods=['DELETE'])
+def delete_payment(payment_id):
+    guard = require_console()
+    if guard: return guard
+    reg = get_registry_db()
+    row = reg.execute('SELECT * FROM %s WHERE id = ?' % _tbl('payments'), (payment_id,)).fetchone()
+    if row is None:
+        return jsonify({'error': 'Payment not found'}), 404
+    row = dict(row)
+    reg.execute('DELETE FROM %s WHERE id = ?' % _tbl('payments'), (payment_id,))
+    reg.commit()
+    acct = account_row(row['account_id']) or {}
+    audit('Deleted payment', '₹%s from %s, received %s' % (format(int(row['amount']), ','),
+                                                           acct.get('name', '?'), str(row['paid_on'])[:10]))
+    return jsonify({'success': True})
+
+
+@app.route('/api/console/activity', methods=['GET'])
+def list_activity():
+    guard = require_console()
+    if guard: return guard
+    rows = get_registry_db().execute('SELECT * FROM %s ORDER BY id DESC LIMIT 300' % _tbl('audit_log')).fetchall()
+    return jsonify({'entries': [{'id': dict(r)['id'], 'at': str(dict(r)['at'] or ''), 'actor': dict(r)['actor'],
+                                 'action': dict(r)['action'], 'detail': dict(r)['detail'] or ''} for r in rows]})
 
 
 @app.route('/api/auction/go_live', methods=['POST'])
@@ -1839,7 +2435,7 @@ def go_live_auction():
     other = live_auction_row()
     if other is not None and other['id'] != g.auction_id:
         return jsonify({'error': 'auction_already_live',
-                        'message': 'End "%s" before taking another auction live.' % other['name']}), 409
+                        'message': _live_elsewhere_message(other)}), 409
     try:
         conn.execute("UPDATE %s SET status = 'live', ended_at = NULL, purge_after = NULL "
                      'WHERE id = ?' % tbl, (g.auction_id,))
@@ -1916,7 +2512,10 @@ def end_auction():
         return jsonify({'success': True, 'already_ended': True})
     report = build_final_report(conn, g.auction)
 
-    purge_after = datetime.datetime.now() + datetime.timedelta(days=RETENTION_DAYS)
+    # A client's data is kept as long as the agency set for them.
+    client = account_row(g.auction.get('client_id'))
+    keep_days = int((client or {}).get('retention_days') or RETENTION_DAYS)
+    purge_after = datetime.datetime.now() + datetime.timedelta(days=keep_days)
     reg = get_registry_db()
     # PostgreSQL returns sale times as datetime objects (SQLite as text), and
     # json.dumps refuses them: on the live site End Auction failed with a 500
@@ -1925,8 +2524,9 @@ def end_auction():
                 'WHERE id = ?' % _registry_table(),
                 (datetime.datetime.now(), purge_after, json.dumps(report, default=str), g.auction_id))
     reg.commit()
+    audit('Ended auction', g.auction['name'])
     return jsonify({'success': True, 'purge_after': str(purge_after),
-                    'retention_days': RETENTION_DAYS})
+                    'retention_days': keep_days})
 
 
 @app.route('/api/auction/reopen', methods=['POST'])
@@ -1940,7 +2540,7 @@ def reopen_auction():
     other = live_auction_row()
     if other is not None and other['id'] != g.auction_id:
         return jsonify({'error': 'auction_already_live',
-                        'message': 'End "%s" first.' % other['name']}), 409
+                        'message': _live_elsewhere_message(other)}), 409
     reg = get_registry_db()
     reg.execute("UPDATE %s SET status = 'live', ended_at = NULL, purge_after = NULL "
                 'WHERE id = ?' % _registry_table(), (g.auction_id,))
@@ -2065,7 +2665,7 @@ def login_portal():
 
 @app.route('/admin')
 def admin_dashboard():
-    if session.get('role') not in ('admin', 'auctioneer'):
+    if session.get('role') not in RUNS_AUCTIONS:
         return redirect('/login')
     return render_template('index.html')
 
@@ -2074,13 +2674,13 @@ def control_view():
     """Dedicated auctioneer control screen. Click a franchise to raise the bid
     and mark them the leader; sell to the leader; pass; draw the next player.
     Meant for a second device while the stage/spectator screens display only."""
-    if session.get('role') not in ('admin', 'auctioneer'):
+    if session.get('role') not in RUNS_AUCTIONS:
         return redirect('/login')
     return render_template('control.html')
 
 @app.route('/team/<int:team_id>')
 def team_dashboard(team_id):
-    if session.get('role') not in ['admin', 'team']:
+    if session.get('role') not in RUNS_AUCTIONS + ('team',):
         return redirect('/login')
     return render_template('team_view.html', team_id=team_id)
 
@@ -2401,6 +3001,33 @@ def roster_view():
     wizard's review step; kept as a standalone URL for reprinting later."""
     return render_template('roster.html')
 
+LOGIN_TRIES = 8             # wrong passwords allowed per login ID and address...
+LOGIN_WINDOW_SECONDS = 600  # ...within this long
+_login_failures = {}
+_login_failures_lock = threading.Lock()
+
+
+def _login_key(login_id):
+    # Behind Render's proxy the caller is the last address it appended; the
+    # earlier ones are whatever the caller claimed.
+    forwarded = request.headers.get('X-Forwarded-For', '')
+    ip = forwarded.split(',')[-1].strip() if forwarded else (request.remote_addr or '')
+    return (login_id.lower(), ip)
+
+
+def login_locked(key):
+    now = time.monotonic()
+    with _login_failures_lock:
+        recent = [t for t in _login_failures.get(key, []) if now - t < LOGIN_WINDOW_SECONDS]
+        _login_failures[key] = recent
+        return len(recent) >= LOGIN_TRIES
+
+
+def login_failed(key):
+    with _login_failures_lock:
+        _login_failures.setdefault(key, []).append(time.monotonic())
+
+
 @app.route('/logout')
 def logout():
     session.clear()
@@ -2413,44 +3040,70 @@ def auth_login():
     session is bound to it — a team password is only ever checked against its
     own auction's teams table.
 
-    The admin door does double duty: a login ID identifies a specific
-    auction's own login (set when that auction was created) and signs the
-    caller in as its auctioneer, bound to it directly with no chooser. Left
-    blank, it is the super-admin password instead."""
+    The admin door takes a login ID and password. The ID is an agency login
+    (to the admin console), a client's login (to their own auctions), or one
+    auction's own login (signed in as its auctioneer, bound to it directly
+    with no chooser). Left blank, the password is the owner's, to the console.
+    Wrong passwords are limited per login ID and address."""
     data = request.json or {}
     role = data.get('role')
     password = data.get('password', '').strip()
 
     if role == 'admin':
+        from werkzeug.security import check_password_hash
         login_id = (data.get('login_id') or '').strip()
+        key = _login_key(login_id)
+        if login_locked(key):
+            return jsonify({'error': 'Too many wrong passwords. Wait 10 minutes and try again.'}), 429
         if login_id:
+            acct = account_by_login(login_id)
+            if acct:
+                if not (acct.get('password_hash') and check_password_hash(acct['password_hash'], password)):
+                    login_failed(key)
+                    return jsonify({'error': 'Incorrect login ID or password'}), 401
+                if acct['status'] != 'active':
+                    return jsonify({'error': 'This login is suspended. Contact the team that gave it to you.'}), 403
+                session.clear()
+                session['user'] = acct['name']
+                session['role'] = acct['kind']
+                session['account_id'] = acct['id']
+                session['sv'] = acct['session_version']
+                _update_account(acct['id'], {'last_login_at': now_local()})
+                return jsonify({'success': True, 'url': '/console' if acct['kind'] == 'partner' else '/admin'})
+
             reg = get_registry_db()
-            tbl = _registry_table()
-            rows = reg.execute("SELECT * FROM %s WHERE login_id IS NOT NULL "
-                               "AND login_id != ''" % tbl).fetchall()
-            match = next((dict(r) for r in rows
-                         if (r['login_id'] or '').lower() == login_id.lower()), None)
-            from werkzeug.security import check_password_hash
+            match = reg.execute("SELECT * FROM %s WHERE LOWER(login_id) = ?" % _registry_table(),
+                                (login_id.lower(),)).fetchone()
+            match = dict(match) if match else None
             if match and match.get('password_hash') and \
                     check_password_hash(match['password_hash'], password):
+                # One of a client's events: open only while the client is.
+                client = account_row(match.get('client_id')) if match.get('client_id') else None
+                if match.get('client_id') and (client is None or client['status'] != 'active'):
+                    return jsonify({'error': 'This login is suspended. Contact the team that gave it to you.'}), 403
+                if client and client_standing(client)[0] == 'expired' and match['status'] == 'setup':
+                    return jsonify({'error': _expired_message(client)}), 403
+                session.clear()
                 session['user'] = login_id
                 session['role'] = 'auctioneer'
                 session['auction_id'] = match['id']
                 return jsonify({'success': True, 'url': '/admin'})
+            login_failed(key)
             return jsonify({'error': 'Incorrect login ID or password'}), 401
 
-        if password == ADMIN_PASSWORD:
+        if hmac.compare_digest(password.encode(), ADMIN_PASSWORD.encode()):
+            session.clear()
             session['user'] = 'admin'
             session['role'] = 'admin'
-            session.pop('auction_id', None)   # land on the chooser, not an auction
-            return jsonify({'success': True, 'url': '/admin'})
+            return jsonify({'success': True, 'url': '/console'})
+        login_failed(key)
         return jsonify({'error': 'Incorrect admin password'}), 401
 
     # One browser holds one sign-in. Opening the team or spectator view on the
     # auctioneer's own browser used to replace the auctioneer's sign-in, and
     # the next SOLD or PASS was refused (403). The auctioneer can already see
     # every team page and the live view, so their sign-in is kept.
-    keep_auctioneer = session.get('role') in ('admin', 'auctioneer')
+    keep_auctioneer = session.get('role') in RUNS_AUCTIONS
 
     if role == 'team':
         live = live_auction_row()
@@ -2561,12 +3214,24 @@ def renew_team_pin(team_id):
 
 @app.route('/api/auth/me')
 def auth_me():
-    return jsonify({
+    out = {
         'logged_in': bool(session.get('user')),
         'username': session.get('user'),
         'role': session.get('role'),
-        'team_id': session.get('team_id')
-    })
+        'team_id': session.get('team_id'),
+        'is_owner': session.get('role') == 'admin',
+    }
+    # A client's chooser shows how long their access lasts and how many of
+    # their events are left.
+    if session.get('role') == 'client':
+        acct = account_row(session.get('account_id'))
+        if acct:
+            standing, left = client_standing(acct)
+            out['account'] = {'name': acct['name'], 'valid_until': acct.get('valid_until'),
+                              'standing': standing, 'days_left': left,
+                              'auction_limit': int(acct.get('auction_limit') or 0),
+                              'events_used': events_used(acct['id'])}
+    return jsonify(out)
 
 
 @app.route('/report')
@@ -2648,14 +3313,20 @@ def rename_categories(c, renames):
 
 
 def confirms_wipe(password):
-    """A password that allows clearing recorded sales: the wipe password, or,
-    for an auction's own auctioneer, that auction's login password."""
+    """A password that allows clearing recorded sales: the wipe password, or
+    the caller's own login password (an auction's own login, a client, or an
+    agency login)."""
     password = password or ''
     if hmac.compare_digest(password.encode(), WIPE_PASSWORD.encode()):
         return True
+    from werkzeug.security import check_password_hash
     if session.get('role') == 'auctioneer' and (g.auction or {}).get('password_hash'):
-        from werkzeug.security import check_password_hash
         return check_password_hash(g.auction['password_hash'], password)
+    # A client or an agency login confirms with its own password: the wipe
+    # password is the owner's.
+    if session.get('role') in ('client', 'partner'):
+        acct = account_row(session.get('account_id'))
+        return bool(acct and acct.get('password_hash')) and check_password_hash(acct['password_hash'], password)
     return False
 
 
@@ -4777,7 +5448,7 @@ PRIVATE_CONFIG = {'sheets_webhook'}
 def sees_private():
     """The auctioneer's console sees everything; every other screen (the
     audience, the stage, team phones, the roster and the report) does not."""
-    return session.get('role') in ('admin', 'auctioneer')
+    return session.get('role') in RUNS_AUCTIONS
 
 
 def public_attributes(attributes):

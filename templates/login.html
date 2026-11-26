@@ -63,7 +63,7 @@
                 <p class="text-zinc-500 text-sm mb-6">Control the auction, manage the player pool, and setup categories.</p>
 
                 <div class="space-y-3 mt-auto">
-                    <input type="text" id="admin-loginid" placeholder="Login ID (optional)" title="Leave blank if you are the main admin" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
+                    <input type="text" id="admin-loginid" placeholder="Login ID" title="The login ID you were given. Only the owner leaves it blank." class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
                     <input type="password" id="admin-pass" placeholder="Password" class="w-full bg-zinc-950 border border-zinc-700 rounded-xl p-3 text-white text-sm font-bold focus:border-amber-500 outline-none">
                     <button onclick="loginAdmin()" class="w-full bg-amber-600 hover:bg-amber-500 text-white font-bold py-3 rounded-xl transition flex items-center justify-center gap-2 shadow-lg shadow-amber-500/20">
                         Control Panel <i class="fa-solid fa-arrow-right"></i>
@@ -142,6 +142,11 @@
             }
             doLogin('team', {team_id: teamId, password: pass}, 'team-error');
         }
+
+        // Enter in a password box signs in, as on any login form.
+        document.getElementById('admin-pass').addEventListener('keydown', e => { if (e.key === 'Enter') loginAdmin(); });
+        document.getElementById('admin-loginid').addEventListener('keydown', e => { if (e.key === 'Enter') loginAdmin(); });
+        document.getElementById('team-pass').addEventListener('keydown', e => { if (e.key === 'Enter') loginTeam(); });
     </script>
 </body>
 </html>
