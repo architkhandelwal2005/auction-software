@@ -87,11 +87,11 @@ client.post('/api/undo', json={})
 check('undo restored A', players(a_id)[0]['status'] == 'unsold')
 check('B still unsold after undo in A', players(b_id)[0]['status'] == 'unsold')
 
-# Only one auction may be live.
+# Both may be live at once, each followed by its own event link.
 use(a_id); r1 = client.post('/api/auction/go_live', json={})
 use(b_id); r2 = client.post('/api/auction/go_live', json={})
 check('A went live', r1.status_code == 200, r1.get_data(as_text=True)[:120])
-check('B refused while A is live', r2.status_code == 409, '%d %s' % (r2.status_code, r2.get_data(as_text=True)[:120]))
+check('B goes live alongside A', r2.status_code == 200, '%d %s' % (r2.status_code, r2.get_data(as_text=True)[:120]))
 
 # Report is locked until the auction ends.
 use(a_id)

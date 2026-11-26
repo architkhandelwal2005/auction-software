@@ -351,9 +351,16 @@ const RoleBadge = ({ role }) => <span className="text-[0.6rem] font-extrabold up
 // lets the auctioneer correct a sale mid-auction: move a player to another
 // team, change the price or team role, or return the player to the pool.
 // Purses are rebalanced on the server, and Undo reverses each change.
+// This auction's event link (auction status): its audience screens, overlay
+// and team sign-in open with ?e=<token>, because several auctions can be
+// live at once and each link follows its own.
+let EVENT_TOKEN = '';
+const eventUrl = (path) =>
+    window.location.origin + path + (EVENT_TOKEN ? (path.includes('?') ? '&' : '?') + 'e=' + EVENT_TOKEN : '');
+
 // What the auctioneer sends a team owner to sign in.
 const pinMessage = (name, pin) =>
-    `${name}: open ${window.location.origin}/login, choose "${name}" under Team Owner, and enter the PIN ${pin}`;
+    `${name}: open ${eventUrl('/login')}, choose "${name}" under Team Owner, and enter the PIN ${pin}`;
 
 const TeamRosterModal = ({ team, onClose, teams = [], onChanged }) => {
     // The team's sign-in PIN, for the auctioneer to send the team owner.
@@ -624,7 +631,7 @@ const ShareModal = ({ teams, onClose }) => {
     const [overlayBg, setOverlayBg] = useState('');
     const [overlayPurses, setOverlayPurses] = useState(false);
     const overlayQuery = [overlayBg && `bg=${overlayBg}`, overlayPurses && 'purses=1'].filter(Boolean).join('&');
-    const overlayUrl = `${origin}/overlay${overlayQuery ? '?' + overlayQuery : ''}`;
+    const overlayUrl = eventUrl(`/overlay${overlayQuery ? '?' + overlayQuery : ''}`);
     // The players' own links: their cards (kept after the auction ends), and
     // the sign-up form.
     const [cardsPath, setCardsPath] = useState('');
@@ -692,8 +699,8 @@ const ShareModal = ({ teams, onClose }) => {
                         </div>
                         <p className="text-xs text-slate-400 mb-2">View-only live feed of the whole auction, sold list, and pool</p>
                         <div className="flex flex-wrap gap-2">
-                            <input readOnly value={`${origin}/live`} className="flex-1 bg-slate-900 border border-slate-700 text-blue-300 px-3 py-1.5 rounded-xl text-xs font-bold" />
-                            <button onClick={() => copy(`${origin}/live`, 'live')} className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded-xl text-xs font-bold transition shadow-sm">
+                            <input readOnly value={eventUrl('/live')} className="flex-1 bg-slate-900 border border-slate-700 text-blue-300 px-3 py-1.5 rounded-xl text-xs font-bold" />
+                            <button onClick={() => copy(eventUrl('/live'), 'live')} className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded-xl text-xs font-bold transition shadow-sm">
                                 {copied === 'live' ? '✓ Copied!' : 'Copy'}
                             </button>
                             <a href="/live" target="_blank" className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3 py-1.5 rounded-xl text-xs font-bold transition flex items-center">
@@ -801,7 +808,7 @@ const ShareModal = ({ teams, onClose }) => {
                                     </div>
                                     <span className="font-bold text-slate-300 text-xs flex-1 truncate">{t.name}</span>
                                     {pins[t.id] && <span className="font-mono text-xs font-extrabold text-amber-300 tracking-widest" title="Team PIN">{pins[t.id]}</span>}
-                                    <button onClick={() => copy(pins[t.id] ? pinMessage(t.name, pins[t.id]) : `${origin}/team/${t.id}`, `team-${t.id}`)}
+                                    <button onClick={() => copy(pins[t.id] ? pinMessage(t.name, pins[t.id]) : eventUrl('/login'), `team-${t.id}`)}
                                         title="The sign-in message for this team: link, team and PIN"
                                         className="bg-slate-900 hover:bg-slate-800 text-slate-300 border border-slate-700 px-3 py-1 rounded-lg text-xs font-bold transition">
                                         {copied === `team-${t.id}` ? '✓ Copied' : 'Copy'}
@@ -1895,6 +1902,97 @@ const daysLeft = (purgeAfter) => {
     return ms <= 0 ? 0 : Math.ceil(ms / 86400000);
 };
 
+// ═══════════════════════════════════════════════
+// HELP: the training video, its chapters, and whom to contact
+// ═══════════════════════════════════════════════
+// The video's link and the support contact are set in the admin console.
+const HELP_CHAPTERS = [
+    ['0:00', 'Intro'], ['0:45', 'Signing in and creating an auction'], ['1:22', 'The setup wizard'],
+    ['3:40', 'Managing players'], ['4:56', 'Teams and team sign-in'], ['5:58', 'Share Links'],
+    ['6:53', 'Running the auction on the stage'], ['10:16', 'The control phone'],
+    ["10:50", "The team owner's phone"], ['11:40', 'Spectators and the livestream'],
+    ['12:17', 'After the auction'], ['13:36', 'Good to know'],
+];
+const youtubeId = (url) => {
+    const m = String(url || '').match(/(?:youtu\.be\/|youtube\.com\/(?:watch\?v=|embed\/|shorts\/|live\/))([\w-]{11})/);
+    return m ? m[1] : '';
+};
+const toSeconds = (t) => t.split(':').reduce((sum, part) => sum * 60 + Number(part), 0);
+
+// Whom a client contacts, in a sentence: for messages when access or events run out.
+const SupportLine = ({ help }) => {
+    if (!help || !(help.support_phone || help.support_email)) return null;
+    const digits = (help.support_phone || '').replace(/\D/g, '');
+    return (
+        <span className="block text-xs mt-1 opacity-90">
+            Contact {help.support_name || 'support'}
+            {help.support_phone && <>: <a className="underline" href={`https://wa.me/${digits.length === 10 ? '91' + digits : digits}`} target="_blank" rel="noopener">{help.support_phone}</a></>}
+            {help.support_email && <>{help.support_phone ? ' or ' : ': '}<a className="underline" href={`mailto:${help.support_email}`}>{help.support_email}</a></>}
+        </span>
+    );
+};
+
+const HelpModal = ({ onClose }) => {
+    const [help, setHelp] = useState(null);
+    const [start, setStart] = useState(0);
+    useEffect(() => { fetch('/api/help').then(r => r.json()).then(setHelp).catch(() => setHelp({})); }, []);
+    const vid = help && youtubeId(help.help_video_url);
+    const digits = ((help && help.support_phone) || '').replace(/\D/g, '');
+    return (
+        <div className="fixed inset-0 z-[200] bg-black/80 flex items-start md:items-center justify-center p-4 overflow-y-auto" onMouseDown={onClose}>
+            <div className="bg-slate-900 border border-slate-800 rounded-3xl w-full max-w-4xl p-5 md:p-7 my-6 max-h-[92vh] overflow-y-auto custom-scrollbar" onMouseDown={e => e.stopPropagation()}>
+                <div className="flex items-center justify-between mb-5">
+                    <h2 className="font-black text-xl"><i className="fa-solid fa-circle-question text-amber-400 mr-2"></i>Help</h2>
+                    <button onClick={onClose} className="text-slate-500 hover:text-white w-9 h-9"><i className="fa-solid fa-xmark text-lg"></i></button>
+                </div>
+                {help === null ? <div className="text-slate-500 py-10 text-center">Loading…</div> : (
+                    <div className="grid md:grid-cols-[1fr_16rem] gap-6">
+                        <div>
+                            {vid ? (
+                                <div className="aspect-video rounded-2xl overflow-hidden bg-black border border-slate-800">
+                                    <iframe key={start} className="w-full h-full" allow="autoplay; encrypted-media; fullscreen" allowFullScreen
+                                        src={`https://www.youtube-nocookie.com/embed/${vid}?rel=0&start=${start}${start ? '&autoplay=1' : ''}`} title="Training video"></iframe>
+                                </div>
+                            ) : help.help_video_url ? (
+                                <a href={help.help_video_url} target="_blank" rel="noopener"
+                                   className="flex items-center justify-center gap-3 aspect-video rounded-2xl bg-slate-950 border border-slate-800 text-amber-400 font-black text-lg hover:border-amber-500">
+                                    <i className="fa-solid fa-circle-play text-4xl"></i> Watch the training video
+                                </a>
+                            ) : (
+                                <div className="flex items-center justify-center aspect-video rounded-2xl bg-slate-950 border border-dashed border-slate-800 text-slate-500 text-sm text-center px-6">
+                                    The training video is not available yet.
+                                </div>
+                            )}
+                            <p className="text-xs text-slate-500 mt-3">The full training: from an empty start to the final report, in about 15 minutes.</p>
+                        </div>
+                        <div>
+                            <h3 className="text-[11px] font-black text-slate-500 tracking-widest mb-2">CHAPTERS</h3>
+                            <div className="space-y-1">
+                                {HELP_CHAPTERS.map(([t, title], i) => {
+                                    const body = <><span className="text-slate-500 w-11 shrink-0 tabular-nums">{t}</span><span>{i}. {title}</span></>;
+                                    const cls = 'w-full text-left flex gap-2 text-sm px-3 py-1.5 rounded-lg hover:bg-slate-800 transition';
+                                    return vid
+                                        ? <button key={t} className={cls} onClick={() => setStart(toSeconds(t))}>{body}</button>
+                                        : <div key={t} className={cls.replace('hover:bg-slate-800 ', '')}>{body}</div>;
+                                })}
+                            </div>
+                            {(help.support_phone || help.support_email) && (
+                                <div className="mt-6 bg-slate-950/60 border border-slate-800 rounded-2xl p-4 text-sm">
+                                    <div className="text-[11px] font-black text-slate-500 tracking-widest mb-2">NEED HELP?</div>
+                                    <div className="font-bold mb-2">{help.support_name || 'Support'}</div>
+                                    {help.support_phone && <a className="block text-emerald-400 hover:text-emerald-300 font-bold mb-1" target="_blank" rel="noopener"
+                                        href={`https://wa.me/${digits.length === 10 ? '91' + digits : digits}`}><i className="fa-brands fa-whatsapp mr-2"></i>{help.support_phone}</a>}
+                                    {help.support_email && <a className="block text-sky-400 hover:text-sky-300 font-bold break-all" href={`mailto:${help.support_email}`}><i className="fa-solid fa-envelope mr-2"></i>{help.support_email}</a>}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                )}
+            </div>
+        </div>
+    );
+};
+
 const AuctionChooser = ({ onOpen }) => {
     const [auctions, setAuctions] = useState(null);
     const [creating, setCreating] = useState(false);
@@ -1905,11 +2003,13 @@ const AuctionChooser = ({ onOpen }) => {
     // console), or a client (their own auctions, within their events).
     const [me, setMe] = useState(null);
     const [clients, setClients] = useState([]);
+    const [help, setHelp] = useState(null);
+    const [showHelp, setShowHelp] = useState(false);
     const consoleUser = me && (me.role === 'admin' || me.role === 'partner');
     const acct = me && me.account;
     const expired = acct && acct.standing === 'expired';
     const eventsLeft = acct ? Math.max(0, acct.auction_limit - acct.events_used) : null;
-    const canCreate = !acct || (!expired && eventsLeft > 0);
+    const canCreate = me && (!acct || (!expired && eventsLeft > 0));
 
     const load = async () => {
         try {
@@ -1919,6 +2019,7 @@ const AuctionChooser = ({ onOpen }) => {
         try {
             const m = await fetch('/api/auth/me').then(r => r.json());
             setMe(m);
+            fetch('/api/help').then(r => r.json()).then(setHelp).catch(() => {});
             if(m.role === 'admin' || m.role === 'partner') {
                 const c = await fetch('/api/console/accounts?kind=client').then(r => r.json());
                 setClients((c.accounts || []).filter(x => x.standing !== 'suspended'));
@@ -1980,7 +2081,8 @@ const AuctionChooser = ({ onOpen }) => {
                             {acct.standing === 'expiring' && ` (${acct.days_left === 0 ? 'last day' : plural(acct.days_left, 'day') + ' left'})`}
                         </span>
                         <span><i className="fa-solid fa-ticket mr-2 opacity-70"></i>Events used <b>{acct.events_used} of {acct.auction_limit}</b></span>
-                        {expired && <span className="w-full text-xs mt-1 opacity-90">You can still finish an auction that is live and open finished ones. To start a new one, ask for your access to be extended.</span>}
+                        {acct.is_demo && <span className="text-xs font-black px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-200 border border-violet-500/30">DEMO</span>}
+                        {expired && <span className="w-full text-xs mt-1 opacity-90">You can still finish an auction that is live and open finished ones. To start a new one, ask for your access to be extended.<SupportLine help={help} /></span>}
                     </div>
                 )}
 
@@ -2031,9 +2133,10 @@ const AuctionChooser = ({ onOpen }) => {
                         className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-black py-4 rounded-3xl transition mb-8 text-lg flex items-center justify-center gap-3">
                         <i className="fa-solid fa-plus"></i> Create New Auction
                     </button>
-                ) : !expired && (
+                ) : me && !expired && (
                     <div className="w-full border border-dashed border-slate-700 text-slate-400 text-sm text-center py-4 px-4 rounded-3xl mb-8">
                         You have used all your events. To run another, ask for one more to be added to your login.
+                        <SupportLine help={help} />
                     </div>
                 )}
 
@@ -2079,10 +2182,14 @@ const AuctionChooser = ({ onOpen }) => {
                     </div>
                 )}
 
-                <div className="text-center mt-10">
+                <div className="text-center mt-10 flex items-center justify-center gap-6">
+                    <button onClick={()=>setShowHelp(true)} className="text-slate-400 hover:text-amber-400 text-xs font-bold transition">
+                        <i className="fa-solid fa-circle-question mr-1.5"></i>Help & training video
+                    </button>
                     <a href="/logout" className="text-slate-600 hover:text-slate-400 text-xs font-bold transition">Log out</a>
                 </div>
             </div>
+            {showHelp && <HelpModal onClose={()=>setShowHelp(false)} />}
         </div>
     );
 };
@@ -2111,6 +2218,7 @@ function App() {
     const [showTeamRoster, setShowTeamRoster] = useState(null);
     const [showShareModal, setShowShareModal] = useState(false);
     const [showTradeModal, setShowTradeModal] = useState(false);
+    const [showHelp, setShowHelp] = useState(false);
     const [editTeam, setEditTeam] = useState(null);
     const [editPlayer, setEditPlayer] = useState(null);
     const [reAnalyze, setReAnalyze] = useState(null); // re-run smart analysis modal
@@ -2170,6 +2278,7 @@ function App() {
     // Entering the app is now two decisions, not one: which auction, and then
     // whether that auction still needs setting up.
     const enterAuction = async (auction, forceWizard) => {
+        EVENT_TOKEN = (auction && auction.event_token) || '';
         setAuctionInfo(auction || null);
         if(forceWizard) { setView('wizard'); return; }
         const res = await loadData();
@@ -2195,7 +2304,7 @@ function App() {
     const refreshAuctionInfo = async () => {
         try {
             const d = await fetch('/api/auction/status').then(r => r.json());
-            if(d && d.id) setAuctionInfo(d);
+            if(d && d.id) { EVENT_TOKEN = d.event_token || ''; setAuctionInfo(d); }
             return d;
         } catch (e) { return null; }
     };
@@ -2729,6 +2838,7 @@ function App() {
             {showTeamRoster && <TeamRosterModal team={teams.find(t=>t.id===showTeamRoster.id)||showTeamRoster} teams={teams} onChanged={loadData} onClose={()=>setShowTeamRoster(null)} />}
             {showShareModal && <ShareModal teams={teams} onClose={()=>setShowShareModal(false)} />}
             {showTradeModal && <TradeModal teams={teams} onDone={loadData} onClose={()=>setShowTradeModal(false)} />}
+            {showHelp && <HelpModal onClose={()=>setShowHelp(false)} />}
 
             {storage && (storage.problem || storage.missing_files > 0 || storage.server_only_files > 0) && (
                 <div className="bg-red-600/90 text-white px-6 py-3 text-sm font-bold flex items-start gap-3">
@@ -2770,7 +2880,7 @@ function App() {
                     {/* Right: Actions */}
                     <div className="flex items-center gap-2 shrink-0">
                         {/* Public Screen */}
-                        <button onClick={()=>window.open('/live','_blank')} title="Open Projector / Public Screen"
+                        <button onClick={()=>window.open(eventUrl('/live'),'_blank')} title="Open Projector / Public Screen"
                             className="w-9 h-9 rounded-xl border border-slate-700 bg-slate-800 text-blue-300 hover:text-white hover:bg-blue-500/20 hover:border-blue-500/40 flex items-center justify-center transition">
                             <i className="fa-solid fa-tv text-sm"></i>
                         </button>
@@ -2798,6 +2908,7 @@ function App() {
                             {icon:'fa-rotate-left', label:'Bring Back Passed Players', onClick:reviveAllPassed},
                             {icon:'fa-right-left', label:'Trade Players', onClick:()=>setShowTradeModal(true)},
                             {icon:'fa-share-nodes', label:'Share Links', onClick:()=>setShowShareModal(true)},
+                            {icon:'fa-circle-question', label:'Help & Training Video', onClick:()=>setShowHelp(true)},
                             {icon:'fa-rotate', label:'Re-sync from Sheet', onClick:resyncSheet},
                             {icon:'fa-images', label:'Fetch Photos from Drive', onClick:fetchDrivePhotos},
                             {divider:true},
@@ -3281,7 +3392,7 @@ function App() {
                     <button onClick={()=>setQuickMode(!quickMode)} className={`px-3 py-1.5 rounded-xl font-bold text-xs transition flex items-center gap-1.5 border ${quickMode ? 'bg-indigo-500/15 text-indigo-300 border-indigo-500/30' : 'bg-slate-900/80 text-slate-500 border-slate-800'}`} title="Skip animations">
                         <i className="fa-solid fa-bolt"></i> {quickMode ? 'Quick Mode ON' : 'Quick Mode OFF'}
                     </button>
-                    <button onClick={()=>window.open('/live', '_blank')} className="text-blue-300 hover:text-white font-bold text-xs bg-blue-500/15 px-3 py-1.5 rounded-xl border border-blue-500/30 hover:bg-blue-500/25 transition">
+                    <button onClick={()=>window.open(eventUrl('/live'), '_blank')} className="text-blue-300 hover:text-white font-bold text-xs bg-blue-500/15 px-3 py-1.5 rounded-xl border border-blue-500/30 hover:bg-blue-500/25 transition">
                         Public Screen ↗
                     </button>
                     <button onClick={()=>window.open('/cricket_auction?admin=1', '_blank')} title="Open Cinematic Stage — Admin Auction View" className="text-amber-300 hover:text-white font-bold text-xs bg-amber-500/15 px-3 py-1.5 rounded-xl border border-amber-500/30 hover:bg-amber-500/25 transition">

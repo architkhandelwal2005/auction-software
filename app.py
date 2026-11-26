@@ -1153,11 +1153,10 @@ def init_registry():
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             ended_at TIMESTAMP, purge_after TIMESTAMP,
             logo_url TEXT, sheet_url TEXT, report_json TEXT)""")
-    # Only one auction may be live at a time. Enforced by the database rather
-    # than by application code, so a race cannot produce two live auctions.
-    tbl = 'public.auctions' if USE_PG else 'auctions'
-    c.execute("CREATE UNIQUE INDEX IF NOT EXISTS ux_auctions_one_live "
-              "ON %s (status) WHERE status = 'live'" % tbl)
+    # Any number of auctions may be live at once, each followed through its
+    # own event link (event_token). Until then only one could be, which this
+    # index enforced.
+    c.execute('DROP INDEX IF EXISTS %sux_auctions_one_live' % ('public.' if USE_PG else ''))
 
     # The client an auction was sold to (accounts.id); empty for the owner's
     # and the agency's own auctions.
@@ -1179,7 +1178,14 @@ def init_registry():
         valid_until TEXT, auction_limit INTEGER DEFAULT 1, retention_days INTEGER DEFAULT 10,
         session_version INTEGER NOT NULL DEFAULT 1,
         created_by TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        last_login_at TIMESTAMP)""" % (pre, key))
+        last_login_at TIMESTAMP, is_demo INTEGER NOT NULL DEFAULT 0)""" % (pre, key))
+    if USE_PG:
+        c.execute('ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS is_demo INTEGER NOT NULL DEFAULT 0')
+    elif 'is_demo' not in [r[1] for r in c.execute('PRAGMA table_info(accounts)').fetchall()]:
+        c.execute('ALTER TABLE accounts ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0')
+    # What the console sets for everyone: the training video, and who clients
+    # contact for help or more events.
+    c.execute('CREATE TABLE IF NOT EXISTS %ssettings (key TEXT PRIMARY KEY, value TEXT)' % pre)
     c.execute("""CREATE TABLE IF NOT EXISTS %spayments (
         id %s, account_id INTEGER NOT NULL, amount INTEGER NOT NULL,
         paid_on TEXT NOT NULL, note TEXT, recorded_by TEXT,
@@ -1389,7 +1395,10 @@ ROUTE_POLICY = {
     'update_account': 'admin', 'reset_account_password': 'admin', 'set_account_status': 'admin',
     'delete_account': 'admin', 'suspend_all_partners': 'admin',
     'list_payments': 'admin', 'add_payment': 'admin', 'delete_payment': 'admin',
-    'list_activity': 'admin',
+    'list_activity': 'admin', 'create_demo': 'admin', 'save_settings': 'admin',
+    # The help page: the training video and whom to contact, for anyone
+    # running an auction.
+    'get_help': 'viewer',
     'save_config': 'admin', 'restart_setup': 'admin', 'reset_auction': 'admin',
     'add_team': 'admin', 'edit_team': 'admin',
     'add_player': 'admin', 'edit_player': 'admin', 'upload_photo': 'admin',
@@ -1481,6 +1490,7 @@ AUCTION_FREE_ENDPOINTS = {
     'console_view', 'list_accounts', 'create_account', 'update_account', 'reset_account_password',
     'set_account_status', 'delete_account', 'suspend_all_partners',
     'list_payments', 'add_payment', 'delete_payment', 'list_activity',
+    'create_demo', 'save_settings', 'get_help',
     # A cards link names its own auction (bind_cards_link).
     'cards_view', 'cards_card_view', 'get_cards', 'get_cards_card',
     'service_worker',
@@ -1526,10 +1536,40 @@ TAKES_TURNS = (MUTATING_ENDPOINTS | {'end_auction'}) - {
 _TURN_LOCK_SPACE = 0x41554354   # "AUCT": PostgreSQL advisory locks for auctions
 
 
-def live_auction_row():
+def sole_live_auction():
+    """The auction live right now, when it is the only one; None when none or
+    several are. A screen opened without an event link follows it, as every
+    screen did when only one auction could be live."""
     conn = get_registry_db()
     tbl = 'public.auctions' if USE_PG else 'auctions'
-    return conn.execute("SELECT * FROM %s WHERE status = 'live' LIMIT 1" % tbl).fetchone()
+    rows = conn.execute("SELECT * FROM %s WHERE status = 'live' LIMIT 2" % tbl).fetchall()
+    return rows[0] if len(rows) == 1 else None
+
+
+# ─── Event links ─────────────────────────────────────────────────────────────
+# Each auction's audience screens, stream overlay and team sign-in are opened
+# from links that name the auction: ?e=<token> on the page, which the page
+# then sends with every request it makes (X-Event, static/auction_guard.js;
+# ?e= on its live stream). Several auctions can be live at once, each with
+# its own screens. The token is the auction's id signed with the server's
+# secret key, so it cannot be guessed, or made for another auction.
+_EVENT_LINK = URLSafeSerializer(app.secret_key, salt='event-screens')
+
+
+def event_token(auction_id):
+    return _EVENT_LINK.dumps(int(auction_id))
+
+
+def event_auction_id(token):
+    """The auction an event token names, or None when it is not one."""
+    try:
+        return int(_EVENT_LINK.loads(token))
+    except (BadSignature, TypeError, ValueError):
+        return None
+
+
+def request_event_token():
+    return request.args.get('e') or request.headers.get('X-Event') or ''
 
 
 def auction_row(auction_id):
@@ -1545,18 +1585,30 @@ def resolve_auction():
         return None
 
     row = None
-    if endpoint in PUBLIC_LIVE_ENDPOINTS and not session.get('auction_id'):
-        row = live_auction_row()
+    token = request_event_token() if endpoint in PUBLIC_LIVE_ENDPOINTS else ''
+    if token:
+        # An audience screen opened from its event link follows that event,
+        # whatever else this browser is signed in to.
+        auction_id = event_auction_id(token)
+        row = auction_row(auction_id) if auction_id is not None else None
+        if row is None:
+            if request.path.startswith('/api/'):
+                return jsonify({'error': 'bad_link', 'message': 'This event link is not complete, or the '
+                                'event no longer exists. Ask the organiser to send it again.'}), 404
+            return redirect('/login')
     elif session.get('auction_id'):
         row = auction_row(session['auction_id'])
         if row is None:
             # The bound auction was deleted or purged out from under the session.
             session.pop('auction_id', None)
     if row is None and endpoint in PUBLIC_LIVE_ENDPOINTS:
-        row = live_auction_row()
+        row = sole_live_auction()
 
     if row is None:
         if request.path.startswith('/api/'):
+            if endpoint in PUBLIC_LIVE_ENDPOINTS:
+                return jsonify({'error': 'no_auction',
+                                'message': 'Open the event link the organiser sent you.'}), 409
             return jsonify({'error': 'no_auction',
                             'message': 'No auction is open. Choose or create one first.'}), 409
         return redirect('/login')
@@ -1751,6 +1803,7 @@ def _auction_summary(row):
         'teams': report.get('team_count'),
         'cards_path': cards_path(row['id']),
         'registration_path': registration_path(row['id']),
+        'event_token': event_token(row['id']),
     }
 
 # ─── Accounts: the agency's staff and its clients ────────────────────────────
@@ -1995,13 +2048,6 @@ def _client_names():
     return {dict(r)['id']: dict(r)['name'] for r in rows}
 
 
-def _live_elsewhere_message(other):
-    """The auction already live, named only to those who may see every auction."""
-    if session.get('role') in CONSOLE_ROLES:
-        return 'End "%s" before taking another auction live.' % other['name']
-    return 'Another event is live on the system right now. Try again once it has ended.'
-
-
 @app.route('/api/auctions', methods=['GET'])
 def list_auctions():
     guard = require_registry()
@@ -2011,6 +2057,7 @@ def list_auctions():
     # the admin returns, which makes this deterministic and free of extra moving
     # parts.
     purge_expired()
+    sweep_demos()
     conn = get_registry_db()
     if session.get('role') == 'client':
         rows = conn.execute('SELECT * FROM %s WHERE client_id = ? ORDER BY id DESC' % _registry_table(),
@@ -2141,6 +2188,7 @@ def _account_out(acct):
                                     'status', 'valid_until', 'auction_limit', 'retention_days', 'created_by')}
     out['created_at'] = str(acct.get('created_at') or '')
     out['last_login_at'] = str(acct.get('last_login_at') or '')
+    out['is_demo'] = bool(acct.get('is_demo'))
     if acct['kind'] == 'client':
         out['standing'], out['days_left'] = client_standing(acct)
     return out
@@ -2209,6 +2257,7 @@ def list_accounts():
         if guard: return guard
     elif kind != 'client':
         return jsonify({'error': 'Unknown kind'}), 400
+    sweep_demos()
     reg = get_registry_db()
     rows = [dict(r) for r in reg.execute("SELECT * FROM %s WHERE kind = ? AND status != 'deleted' ORDER BY name"
                                          % _tbl('accounts'), (kind,)).fetchall()]
@@ -2413,6 +2462,152 @@ def delete_payment(payment_id):
     return jsonify({'success': True})
 
 
+# ─── Demo logins ─────────────────────────────────────────────────────────────
+# For someone the agency is showing the software to: a client login made in
+# one click, with one auction already set up and launched (a cricket league,
+# 8 teams, 100 players), ready to draw and bid. It works until the end of the
+# next day, and is removed with its auction the day after that.
+DEMO_DAYS = 2
+DEMO_TEAMS = [('Royal Strikers', '#ef4444'), ('Thunder Kings', '#3b82f6'), ('Coastal Warriors', '#10b981'),
+              ('Desert Hawks', '#f59e0b'), ('Mountain Lions', '#8b5cf6'), ('River Rhinos', '#ec4899'),
+              ('City Titans', '#06b6d4'), ('Valley Vipers', '#84cc16')]
+
+
+def seed_demo_auction(auction_id):
+    """Set a new auction up as the wizard would: players and their
+    categories from the sample sheet, squad rules, eight teams with purses,
+    and the cricket stage."""
+    with open(os.path.join(BASE_DIR, 'test_players.csv'), encoding='utf-8') as f:
+        rows = [r for r in csv.reader(f)][1:]
+    players = [(r[0].strip(), r[1].strip(), float(r[2]), r[3].strip()) for r in rows if r and r[0].strip()]
+    teams = len(DEMO_TEAMS)
+    counts = {}
+    for _, cat, _, _ in players:
+        counts[cat] = counts.get(cat, 0) + 1
+    squad = len(players) // teams
+    purse = int(round(sum(p[2] for p in players) / teams * 2.5, -2))
+    conn = open_auction_conn(auction_id)
+    try:
+        for row in players:
+            conn.execute('INSERT INTO players (name, category, base_price, photo_url) VALUES (?, ?, ?, ?)', row)
+        for cat, n in counts.items():
+            conn.execute('INSERT INTO category_rules (category, base_price, min_per_team, max_per_team) '
+                         'VALUES (?, ?, ?, ?)', (cat, min(p[2] for p in players if p[1] == cat), n // teams,
+                                                 -(-n // teams)))
+        for name, color in DEMO_TEAMS:
+            conn.execute('INSERT INTO teams (name, total_budget, remaining_budget, color, pin) VALUES (?, ?, ?, ?, ?)',
+                         (name, purse, purse, color, new_pin()))
+        for key, value in {'event_name': 'Demo Premier League', 'organisation_name': 'Auction Pro Suite',
+                           'sport_theme': 'cricket', 'setup_done': 'true', 'display_fields': '[]',
+                           'min_players_per_team': str(squad), 'bid_increment': '5'}.items():
+            conn.execute('INSERT OR REPLACE INTO config (key, value) VALUES (?, ?)', (key, value))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def sweep_demos():
+    """Remove demo logins whose last day has passed, with their auctions.
+    Run when the console or the chooser lists things, like purge_expired."""
+    reg = get_registry_db()
+    yesterday = (today_local() - datetime.timedelta(days=1)).isoformat()
+    try:
+        demos = [dict(r) for r in reg.execute(
+            "SELECT * FROM %s WHERE is_demo = 1 AND status != 'deleted' AND valid_until < ?"
+            % _tbl('accounts'), (yesterday,)).fetchall()]
+    except Exception:
+        return
+    for acct in demos:
+        auctions = [dict(r) for r in reg.execute('SELECT id FROM %s WHERE client_id = ?' % _registry_table(),
+                                                 (acct['id'],)).fetchall()]
+        for a in auctions:
+            destroy_auction_storage(a['id'])
+            reg.execute('DELETE FROM %s WHERE id = ?' % _registry_table(), (a['id'],))
+        reg.execute("UPDATE %s SET status = 'deleted', login_id = NULL, password_hash = '', "
+                    'session_version = session_version + 1 WHERE id = ?' % _tbl('accounts'), (acct['id'],))
+        reg.commit()
+        account_changed()
+
+
+@app.route('/api/console/demos', methods=['POST'])
+def create_demo():
+    guard = require_console()
+    if guard: return guard
+    data = request.json or {}
+    name = str(data.get('name') or '').strip()[:80] or 'Demo'
+    login_id = ''
+    for _ in range(20):
+        candidate = 'demo-' + ''.join(secrets.choice('abcdefghjkmnpqrstuvwxyz23456789') for _ in range(5))
+        if not login_id_taken(candidate):
+            login_id = candidate
+            break
+    from werkzeug.security import generate_password_hash
+    password = new_password()
+    valid_until = (today_local() + datetime.timedelta(days=DEMO_DAYS - 1)).isoformat()
+    account_id = _insert('accounts', {
+        'kind': 'client', 'name': name, 'login_id': login_id, 'password_hash': generate_password_hash(password),
+        'phone': str(data.get('phone') or '').strip()[:30], 'notes': 'Demo login', 'status': 'active',
+        'valid_until': valid_until, 'auction_limit': 1, 'retention_days': 1, 'session_version': 1,
+        'is_demo': 1, 'created_by': actor_name(), 'created_at': now_local()})
+    # Live, as the wizard leaves an auction it launches: the dashboard opens
+    # on it, ready to draw.
+    auction_id = _insert('auctions', {'name': 'Demo Premier League', 'slug': 'demo-premier-league',
+                                      'login_id': '', 'password_hash': '', 'status': 'live',
+                                      'client_id': account_id})
+    try:
+        create_auction_storage(auction_id)
+        seed_demo_auction(auction_id)
+    except Exception as exc:
+        destroy_auction_storage(auction_id)
+        reg = get_registry_db()
+        reg.execute('DELETE FROM %s WHERE id = ?' % _registry_table(), (auction_id,))
+        reg.execute('DELETE FROM %s WHERE id = ?' % _tbl('accounts'), (account_id,))
+        reg.commit()
+        account_changed()
+        return jsonify({'error': 'Could not set the demo up: %s' % exc}), 500
+    account_changed()
+    audit('Made a demo login', '%s (%s), until %s' % (name, login_id, valid_until))
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id)), 'password': password})
+
+
+# ─── Help: the training video and whom to contact ────────────────────────────
+HELP_KEYS = ('help_video_url', 'support_name', 'support_phone', 'support_email')
+
+
+def read_settings():
+    rows = get_registry_db().execute('SELECT key, value FROM %s' % _tbl('settings')).fetchall()
+    have = {dict(r)['key']: dict(r)['value'] for r in rows}
+    return {k: have.get(k) or '' for k in HELP_KEYS}
+
+
+@app.route('/api/help', methods=['GET'])
+def get_help():
+    return jsonify(read_settings())
+
+
+@app.route('/api/console/settings', methods=['POST'])
+def save_settings():
+    guard = require_console()
+    if guard: return guard
+    data = request.json or {}
+    video = str(data.get('help_video_url') or '').strip()[:500]
+    if video and not re.match(r'^https://', video):
+        return jsonify({'error': 'The video link must start with https://'}), 400
+    values = {'help_video_url': video, 'support_name': str(data.get('support_name') or '').strip()[:80],
+              'support_phone': str(data.get('support_phone') or '').strip()[:30],
+              'support_email': str(data.get('support_email') or '').strip()[:120]}
+    reg = get_registry_db()
+    before = read_settings()
+    for key, value in values.items():
+        reg.execute('DELETE FROM %s WHERE key = ?' % _tbl('settings'), (key,))
+        reg.execute('INSERT INTO %s (key, value) VALUES (?, ?)' % _tbl('settings'), (key, value))
+    reg.commit()
+    changed = [k.replace('_', ' ') for k in HELP_KEYS if before[k] != values[k]]
+    if changed:
+        audit('Changed help settings', ', '.join(changed))
+    return jsonify({'success': True, 'settings': values})
+
+
 @app.route('/api/console/activity', methods=['GET'])
 def list_activity():
     guard = require_console()
@@ -2424,26 +2619,17 @@ def list_activity():
 
 @app.route('/api/auction/go_live', methods=['POST'])
 def go_live_auction():
-    """Setup complete: this auction becomes the one the public screens follow.
-    A unique index on the registry allows only one live auction at a time."""
+    """Setup complete: the auction goes live, and its event link's screens
+    follow it. Other auctions may be live at the same time."""
     guard = require_admin_or_auctioneer()
     if guard: return guard
     conn = get_registry_db()
-    tbl = _registry_table()
     if g.auction['status'] == 'live':
         return jsonify({'success': True, 'already_live': True})
-    other = live_auction_row()
-    if other is not None and other['id'] != g.auction_id:
-        return jsonify({'error': 'auction_already_live',
-                        'message': _live_elsewhere_message(other)}), 409
-    try:
-        conn.execute("UPDATE %s SET status = 'live', ended_at = NULL, purge_after = NULL "
-                     'WHERE id = ?' % tbl, (g.auction_id,))
-        conn.commit()
-    except Exception:
-        conn.rollback()
-        return jsonify({'error': 'auction_already_live',
-                        'message': 'Another auction is already live.'}), 409
+    conn.execute("UPDATE %s SET status = 'live', ended_at = NULL, purge_after = NULL "
+                 'WHERE id = ?' % _registry_table(), (g.auction_id,))
+    conn.commit()
+    audit('Took auction live', g.auction['name'])
     return jsonify({'success': True})
 
 
@@ -2537,10 +2723,6 @@ def reopen_auction():
         return jsonify({'error': 'This auction\'s data has been purged and cannot be reopened.'}), 400
     if g.auction['status'] != 'ended':
         return jsonify({'success': True, 'already_open': True})
-    other = live_auction_row()
-    if other is not None and other['id'] != g.auction_id:
-        return jsonify({'error': 'auction_already_live',
-                        'message': _live_elsewhere_message(other)}), 409
     reg = get_registry_db()
     reg.execute("UPDATE %s SET status = 'live', ended_at = NULL, purge_after = NULL "
                 'WHERE id = ?' % _registry_table(), (g.auction_id,))
@@ -3105,11 +3287,25 @@ def auth_login():
     # every team page and the live view, so their sign-in is kept.
     keep_auctioneer = session.get('role') in RUNS_AUCTIONS
 
+    # Team owners and spectators join the event their link names (the login
+    # page passes on its ?e=), or else the one auction live right now.
+    event = None
+    if role in ('team', 'spectator'):
+        token = data.get('event') or ''
+        if token:
+            event_id = event_auction_id(token)
+            event = auction_row(event_id) if event_id is not None else None
+            if event is None or event['status'] in ('ended', 'purged'):
+                return jsonify({'error': 'This event link is not valid any more. Ask the organiser for the current one.'}), 409
+        else:
+            event = sole_live_auction()
+            if event is None:
+                return jsonify({'error': 'Open the event link the organiser sent you, then sign in.'}), 409
+        event = dict(event)
+    screen_query = '?e=' + event_token(event['id']) if event else ''
+
     if role == 'team':
-        live = live_auction_row()
-        if live is None:
-            return jsonify({'error': 'No auction is live right now.'}), 409
-        auction_id = dict(live)['id']
+        auction_id = event['id']
         team_id = data.get('team_id')
         conn = open_auction_conn(auction_id)
         row = conn.execute('SELECT name, pin FROM teams WHERE id=?', (team_id,)).fetchone()
@@ -3135,15 +3331,12 @@ def auth_login():
         return jsonify({'error': "Incorrect PIN. It is the 6 digits the auctioneer sent your team."}), 401
 
     elif role == 'spectator':
-        live = live_auction_row()
-        if live is None:
-            return jsonify({'error': 'No auction is live right now.'}), 409
         if keep_auctioneer:
-            return jsonify({'success': True, 'url': '/live'})
+            return jsonify({'success': True, 'url': '/live' + screen_query})
         session['user'] = 'spectator'
         session['role'] = 'viewer'
-        session['auction_id'] = dict(live)['id']
-        return jsonify({'success': True, 'url': '/live'})
+        session['auction_id'] = event['id']
+        return jsonify({'success': True, 'url': '/live' + screen_query})
 
     return jsonify({'error': 'Invalid role'}), 400
 
@@ -3228,7 +3421,7 @@ def auth_me():
         if acct:
             standing, left = client_standing(acct)
             out['account'] = {'name': acct['name'], 'valid_until': acct.get('valid_until'),
-                              'standing': standing, 'days_left': left,
+                              'standing': standing, 'days_left': left, 'is_demo': bool(acct.get('is_demo')),
                               'auction_limit': int(acct.get('auction_limit') or 0),
                               'events_used': events_used(acct['id'])}
     return jsonify(out)

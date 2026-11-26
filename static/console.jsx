@@ -74,7 +74,9 @@ const Modal = ({ title, onClose, children, wide }) => (
 const Credentials = ({ account, password, onClose }) => {
     const [copied, setCopied] = useState(false);
     const site = window.location.origin + '/login';
-    const message = account.kind === 'client'
+    const message = account.is_demo
+        ? `Try Auction Pro Suite\n\nSite: ${site}\nLogin ID: ${account.login_id}\nPassword: ${password}\n\nSign in under Auctioneer. A sample cricket auction (8 teams, 100 players) is ready: open it, click Go Live, and run the bidding. This demo works until ${fmtDate(account.valid_until)}.`
+        : account.kind === 'client'
         ? `Your Auction Pro Suite login\n\nSite: ${site}\nLogin ID: ${account.login_id}\nPassword: ${password}\nValid until: ${fmtDate(account.valid_until)}\n\nOpen the site, and sign in under Auctioneer with this login ID and password.`
         : `Your Auction Pro Suite admin login\n\nSite: ${site}\nLogin ID: ${account.login_id}\nPassword: ${password}\n\nSign in under Auctioneer with this login ID and password; it opens the admin console.`;
     const copy = async () => {
@@ -169,6 +171,33 @@ const AccountForm = ({ kind, account, onSaved, onClose }) => {
                     </button>
                     <button onClick={onClose} className={btn.ghost}>Cancel</button>
                 </div>
+            </div>
+        </Modal>
+    );
+};
+
+// A demo login: one click, with a sample auction already set up.
+const DemoForm = ({ onSaved, onClose }) => {
+    const [f, setF] = useState({ name: '', phone: '' });
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const save = async () => {
+        setBusy(true); setError('');
+        try { onSaved(await api('POST', '/api/console/demos', f)); }
+        catch (e) { setError(e.message); }
+        setBusy(false);
+    };
+    return (
+        <Modal title="New demo login" onClose={onClose}>
+            <p className="text-sm text-slate-400 mb-5">For someone you are showing the software to. They get a login with a cricket
+                auction already set up (8 teams, 100 players), ready to go live. It works until the end of tomorrow, then removes itself.</p>
+            <div className="space-y-4">
+                <Field label="Who is it for?"><input autoFocus className={inputCls} value={f.name} placeholder="Green Valley Society"
+                    onChange={e => setF({ ...f, name: e.target.value })} /></Field>
+                <Field label="Phone (optional)"><input className={inputCls} value={f.phone} onChange={e => setF({ ...f, phone: e.target.value })} /></Field>
+                {error && <div className="text-red-400 text-sm font-bold">{error}</div>}
+                <div className="flex gap-3"><button onClick={save} disabled={busy} className={btn.primary + ' flex-1'}>{busy ? 'Setting up…' : 'Make demo login'}</button>
+                    <button onClick={onClose} className={btn.ghost}>Cancel</button></div>
             </div>
         </Modal>
     );
@@ -308,6 +337,7 @@ const ClientsTab = ({ data, reload }) => {
     const [q, setQ] = useState('');
     const [filter, setFilter] = useState('all');
     const [creating, setCreating] = useState(false);
+    const [demo, setDemo] = useState(false);
     const [openId, setOpenId] = useState(null);
     const [creds, setCreds] = useState(null);
     const list = data.clients.filter(c =>
@@ -327,6 +357,7 @@ const ClientsTab = ({ data, reload }) => {
                         </button>
                     ))}
                 </div>
+                <button onClick={() => setDemo(true)} className={btn.ghost}><i className="fa-solid fa-flask mr-2"></i>New demo</button>
                 <button onClick={() => setCreating(true)} className={btn.primary}><i className="fa-solid fa-plus mr-2"></i>New client</button>
             </div>
             {list.length === 0 ? (
@@ -344,7 +375,8 @@ const ClientsTab = ({ data, reload }) => {
                                     <div className="font-black truncate">{c.name}</div>
                                     <div className="text-[11px] text-slate-500 truncate">{c.login_id}{c.contact ? ' · ' + c.contact : ''}{c.phone ? ' · ' + c.phone : ''}</div>
                                 </div>
-                                <div><Chip cls={st.cls}>{st.label}{c.standing === 'expiring' ? ` · ${c.days_left}d` : ''}</Chip></div>
+                                <div className="flex gap-1.5 flex-wrap"><Chip cls={st.cls}>{st.label}{c.standing === 'expiring' ? ` · ${c.days_left}d` : ''}</Chip>
+                                    {c.is_demo && <Chip cls="bg-violet-500/15 text-violet-300 border-violet-500/30">Demo</Chip>}</div>
                                 <div className="text-xs"><div className="text-slate-500">Valid until</div><b>{fmtDate(c.valid_until)}</b></div>
                                 <div className="text-xs"><div className="text-slate-500">Events</div><b>{c.events_used} / {c.auction_limit}</b></div>
                                 <div className="text-xs"><div className="text-slate-500">Paid</div><b>{rupees(c.total_paid)}</b></div>
@@ -355,6 +387,7 @@ const ClientsTab = ({ data, reload }) => {
             )}
             {creating && <AccountForm kind="client" onClose={() => setCreating(false)}
                                       onSaved={(d) => { setCreating(false); setCreds(d); reload(); }} />}
+            {demo && <DemoForm onClose={() => setDemo(false)} onSaved={(d) => { setDemo(false); setCreds(d); reload(); }} />}
             {creds && <Credentials account={creds.account} password={creds.password} onClose={() => setCreds(null)} />}
             {open && <ClientDetail client={open} auctions={data.auctions} payments={data.payments}
                                    onChanged={reload} onClose={() => setOpenId(null)} />}
@@ -437,6 +470,42 @@ const ActivityTab = ({ data }) => (
     </div>
 );
 
+// What clients see on their Help page: the training video, and whom to
+// contact for help, an extension or another event.
+const SettingsTab = ({ data, reload }) => {
+    const [f, setF] = useState(data.help);
+    const [msg, setMsg] = useState('');
+    const set = (k) => (e) => setF({ ...f, [k]: e.target.value });
+    const save = async () => {
+        setMsg('');
+        try { await api('POST', '/api/console/settings', f); setMsg('Saved.'); reload(); }
+        catch (e) { setMsg(e.message); }
+    };
+    return (
+        <div className="max-w-xl space-y-5">
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <h3 className="font-black">Training video</h3>
+                <Field label="Video link" hint="A YouTube link (unlisted is fine) or any https:// link. Clients see it under Help.">
+                    <input className={inputCls} value={f.help_video_url} onChange={set('help_video_url')} placeholder="https://youtu.be/…" />
+                </Field>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-2xl p-5 space-y-4">
+                <h3 className="font-black">Support contact</h3>
+                <p className="text-xs text-slate-500 -mt-2">Shown to clients on Help, and when their access or events run out.</p>
+                <Field label="Name"><input className={inputCls} value={f.support_name} onChange={set('support_name')} placeholder="Auction Pro Suite support" /></Field>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <Field label="Phone / WhatsApp"><input className={inputCls} value={f.support_phone} onChange={set('support_phone')} placeholder="+91 98…" /></Field>
+                    <Field label="Email"><input type="email" className={inputCls} value={f.support_email} onChange={set('support_email')} /></Field>
+                </div>
+            </div>
+            <div className="flex items-center gap-4">
+                <button onClick={save} className={btn.primary}>Save</button>
+                {msg && <span className="text-sm text-slate-400">{msg}</span>}
+            </div>
+        </div>
+    );
+};
+
 const TeamTab = ({ data, reload }) => {
     const [creating, setCreating] = useState(false);
     const [creds, setCreds] = useState(null);
@@ -492,15 +561,16 @@ function Console() {
 
     const reload = async () => {
         try {
-            const [clients, auctions, pay, activity, partners] = await Promise.all([
+            const [clients, auctions, pay, activity, help, partners] = await Promise.all([
                 api('GET', '/api/console/accounts?kind=client'),
                 api('GET', '/api/auctions'),
                 api('GET', '/api/console/payments'),
                 api('GET', '/api/console/activity'),
+                api('GET', '/api/help'),
                 me && me.is_owner ? api('GET', '/api/console/accounts?kind=partner') : Promise.resolve({ accounts: [] }),
             ]);
             setData({ clients: clients.accounts, auctions: auctions.auctions, payments: pay.payments,
-                      totals: pay.totals, activity: activity.entries, partners: partners.accounts });
+                      totals: pay.totals, activity: activity.entries, help, partners: partners.accounts });
             setError('');
         } catch (e) { setError(e.message); }
     };
@@ -508,7 +578,8 @@ function Console() {
     useEffect(() => { if (me) reload(); }, [me]);
 
     const tabs = [['clients', 'Clients', 'fa-users'], ['auctions', 'Auctions', 'fa-gavel'],
-                  ['payments', 'Payments', 'fa-indian-rupee-sign'], ['activity', 'Activity', 'fa-clock-rotate-left']];
+                  ['payments', 'Payments', 'fa-indian-rupee-sign'], ['activity', 'Activity', 'fa-clock-rotate-left'],
+                  ['settings', 'Help & contact', 'fa-circle-question']];
     if (me && me.is_owner) tabs.push(['team', 'Agency logins', 'fa-user-shield']);
 
     return (
@@ -536,6 +607,7 @@ function Console() {
                     tab === 'auctions' ? <AuctionsTab data={data} /> :
                     tab === 'payments' ? <PaymentsTab data={data} reload={reload} /> :
                     tab === 'activity' ? <ActivityTab data={data} /> :
+                    tab === 'settings' ? <SettingsTab data={data} reload={reload} /> :
                     <TeamTab data={data} reload={reload} />
                 )}
             </div>

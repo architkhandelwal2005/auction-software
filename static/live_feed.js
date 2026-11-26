@@ -68,7 +68,9 @@ window.LiveFeed = (function () {
 
   function openStream() {
     if (stream || !window.EventSource) return;
-    stream = new EventSource('/api/live_stream');
+    // A stream cannot send headers: an event link's token goes on its address.
+    const event = new URLSearchParams(location.search).get('e');
+    stream = new EventSource('/api/live_stream' + (event ? '?e=' + encodeURIComponent(event) : ''));
     stream.onmessage = e => {
       let msg;
       try { msg = JSON.parse(e.data); } catch (err) { return; }

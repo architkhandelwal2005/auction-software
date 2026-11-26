@@ -11,11 +11,32 @@
    or, on a page that can switch auctions, from the first answer naming one.
    Opening or creating an auction from this page switches it on purpose, so
    it then learns the new one. */
+/* An audience screen opened from an event link (?e=<token>) also names its
+   event with every request (X-Event), and keeps ?e= on this site's own links
+   it opens, so a card or the roster follows the same event. Several
+   auctions can be live at once, each with its own link. */
 (function () {
   const script = document.currentScript;
   let pinned = (script && script.dataset.auction) || '';
   let reloading = false;
   const plain = window.fetch.bind(window);
+  const event = new URLSearchParams(location.search).get('e') || '';
+
+  function withEvent(href) {
+    if (!event) return href;
+    const url = new URL(href, location.href);
+    if (url.origin !== location.origin || url.pathname.startsWith('/api/') || url.searchParams.has('e')) return href;
+    url.searchParams.set('e', event);
+    return url.href;
+  }
+  if (event) {
+    document.addEventListener('click', function (e) {
+      const a = e.target.closest && e.target.closest('a[href]');
+      if (a) a.href = withEvent(a.getAttribute('href'));
+    }, true);
+    const open = window.open.bind(window);
+    window.open = function (href, ...rest) { return open(href ? withEvent(href) : href, ...rest); };
+  }
 
   function apiPath(input) {
     const url = new URL(typeof input === 'string' ? input : input.url, location.href);
@@ -26,9 +47,10 @@
     const path = apiPath(input);
     if (!path) return plain(input, init);
     const opts = Object.assign({}, init);
-    if (pinned) {
+    if (pinned || event) {
       const headers = new Headers(opts.headers || (input instanceof Request ? input.headers : undefined));
-      headers.set('X-Auction-Id', pinned);
+      if (pinned) headers.set('X-Auction-Id', pinned);
+      if (event) headers.set('X-Event', event);
       opts.headers = headers;
     }
     const res = await plain(input, opts);
