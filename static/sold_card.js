@@ -244,7 +244,9 @@ window.SoldCard = (function () {
     x.fillStyle = 'rgba(255,255,255,0.45)';
     x.textAlign = 'center';
     const credit = ev.sponsor_name ? 'Sponsored by ' + ev.sponsor_name + '   ·   ' : '';
-    x.fillText(credit + 'Auction Pro Suite', W / 2, H - 52 - (story ? 110 : 0));
+    // A white-labelled client's cards carry its own name instead of ours.
+    const maker = ev.powered_by === false ? (ev.organisation_name || '') : 'Powered by Auction Pro Suite';
+    x.fillText((credit + maker).replace(/ {3}· {3}$/, ''), W / 2, H - 52 - (story ? 110 : 0));
     x.textAlign = 'left';
   }
 

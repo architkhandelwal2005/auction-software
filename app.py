@@ -828,7 +828,8 @@ def _asset_version():
 @app.context_processor
 def inject_asset_version():
     # auction_pin: the auction a page was opened for (static/auction_guard.js).
-    return {'asset_v': _asset_version(), 'auction_pin': g.get('auction_id') or ''}
+    return {'asset_v': _asset_version(), 'auction_pin': g.get('auction_id') or '',
+            'brand': brand_for_auction(g.get('auction'))}
 
 # ── PostgreSQL connection pool ──
 # Reuse warm connections instead of opening a fresh one per request (a fresh
@@ -1179,10 +1180,15 @@ def init_registry():
         session_version INTEGER NOT NULL DEFAULT 1,
         created_by TEXT, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
         last_login_at TIMESTAMP, is_demo INTEGER NOT NULL DEFAULT 0)""" % (pre, key))
-    if USE_PG:
-        c.execute('ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS is_demo INTEGER NOT NULL DEFAULT 0')
-    elif 'is_demo' not in [r[1] for r in c.execute('PRAGMA table_info(accounts)').fetchall()]:
-        c.execute('ALTER TABLE accounts ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0')
+    # Added later: demo logins, and a client's own brand (white-labelling).
+    added = (('is_demo', 'INTEGER NOT NULL DEFAULT 0'), ('brand_name', 'TEXT'), ('brand_logo', 'TEXT'),
+             ('white_label', 'INTEGER NOT NULL DEFAULT 0'))
+    have = None if USE_PG else [r[1] for r in c.execute('PRAGMA table_info(accounts)').fetchall()]
+    for col, decl in added:
+        if USE_PG:
+            c.execute('ALTER TABLE public.accounts ADD COLUMN IF NOT EXISTS %s %s' % (col, decl))
+        elif col not in have:
+            c.execute('ALTER TABLE accounts ADD COLUMN %s %s' % (col, decl))
     # What the console sets for everyone: the training video, and who clients
     # contact for help or more events.
     c.execute('CREATE TABLE IF NOT EXISTS %ssettings (key TEXT PRIMARY KEY, value TEXT)' % pre)
@@ -1396,6 +1402,7 @@ ROUTE_POLICY = {
     'delete_account': 'admin', 'suspend_all_partners': 'admin',
     'list_payments': 'admin', 'add_payment': 'admin', 'delete_payment': 'admin',
     'list_activity': 'admin', 'create_demo': 'admin', 'save_settings': 'admin',
+    'set_account_logo': 'admin',
     # The help page: the training video and whom to contact, for anyone
     # running an auction.
     'get_help': 'viewer',
@@ -1490,7 +1497,7 @@ AUCTION_FREE_ENDPOINTS = {
     'console_view', 'list_accounts', 'create_account', 'update_account', 'reset_account_password',
     'set_account_status', 'delete_account', 'suspend_all_partners',
     'list_payments', 'add_payment', 'delete_payment', 'list_activity',
-    'create_demo', 'save_settings', 'get_help',
+    'create_demo', 'save_settings', 'get_help', 'set_account_logo',
     # A cards link names its own auction (bind_cards_link).
     'cards_view', 'cards_card_view', 'get_cards', 'get_cards_card',
     'service_worker',
@@ -1887,6 +1894,24 @@ def account_row(account_id):
 
 def account_changed():
     _account_cache.clear()
+    shared_reads_changed()   # /api/config carries the client's brand
+
+
+DEFAULT_BRAND = {'name': '', 'logo': '', 'powered_by': True}
+
+
+def brand_of(acct):
+    """How a client's screens are branded: its own name and logo, if it has
+    them, and whether the small "Powered by Auction Pro Suite" line shows.
+    Only the owner can hide that line (white_label)."""
+    if not acct or acct.get('kind') != 'client':
+        return dict(DEFAULT_BRAND)
+    return {'name': acct.get('brand_name') or '', 'logo': acct.get('brand_logo') or '',
+            'powered_by': not acct.get('white_label')}
+
+
+def brand_for_auction(auction):
+    return brand_of(account_row(auction.get('client_id')) if auction else None)
 
 
 def account_by_login(login_id):
@@ -2127,6 +2152,8 @@ def create_auction():
 
     conn2 = open_auction_conn(auction_id)
     conn2.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('event_name', ?)", (name,))
+    if client is not None:
+        copy_brand_into_auction(conn2, auction_id, brand_of(client))
     conn2.commit()
     conn2.close()
 
@@ -2191,6 +2218,9 @@ def _account_out(acct):
     out['is_demo'] = bool(acct.get('is_demo'))
     if acct['kind'] == 'client':
         out['standing'], out['days_left'] = client_standing(acct)
+        out['brand_name'] = acct.get('brand_name') or ''
+        out['brand_logo'] = acct.get('brand_logo') or ''
+        out['white_label'] = bool(acct.get('white_label'))
     return out
 
 
@@ -2222,6 +2252,10 @@ def _account_fields(data, kind, account_id=None):
             return None, 'Events allowed must be between 0 and 999.'
         if not 1 <= f['retention_days'] <= 365:
             return None, 'Days to keep data must be between 1 and 365.'
+        f['brand_name'] = text('brand_name', 60)
+        # Hiding "Powered by Auction Pro Suite" is the owner's call alone.
+        if session.get('role') == 'admin' and 'white_label' in data:
+            f['white_label'] = 1 if data.get('white_label') else 0
     return f, None
 
 
@@ -2324,7 +2358,8 @@ def update_account(account_id):
     if error:
         return jsonify({'error': error}), 400
     labels = {'valid_until': 'valid until', 'auction_limit': 'events allowed', 'retention_days': 'data kept (days)',
-              'login_id': 'login ID', 'name': 'name'}
+              'login_id': 'login ID', 'name': 'name', 'brand_name': 'brand name',
+              'white_label': 'hide "Powered by" (1 = hidden)'}
     changes = ['%s %s → %s' % (labels[k], acct.get(k), v) for k, v in fields.items()
                if k in labels and str(acct.get(k) or '') != str(v or '')]
     others = [k for k in fields if k not in labels and str(acct.get(k) or '') != str(fields[k] or '')]
@@ -2333,6 +2368,52 @@ def update_account(account_id):
         audit('Updated %s' % _KIND_LABEL[acct['kind']],
               '%s: %s' % (acct['name'], ', '.join(changes + (['contact details'] if others else []))))
     return jsonify({'success': True, 'account': _account_out(account_row(account_id))})
+
+
+BRAND_LOGO_TYPES = {'png', 'jpg', 'jpeg', 'webp', 'gif'}   # no SVG: it could carry script
+BRAND_LOGO_MAX = 3 * 1024 * 1024
+
+
+@app.route('/api/console/accounts/<int:account_id>/logo', methods=['POST', 'DELETE'])
+def set_account_logo(account_id):
+    """A client's logo, shown on its sign-in page and auctions. DELETE
+    removes it."""
+    guard = require_console()
+    if guard: return guard
+    acct, refused = _editable_account(account_id)
+    if refused: return refused
+    if acct['kind'] != 'client':
+        return jsonify({'error': 'Only a client has a logo.'}), 400
+    url = ''
+    if request.method == 'POST':
+        file = request.files.get('logo')
+        ext = file.filename.rsplit('.', 1)[-1].lower() if file and '.' in file.filename else ''
+        if ext not in BRAND_LOGO_TYPES:
+            return jsonify({'error': 'Pick a PNG, JPG, WEBP or GIF image.'}), 400
+        data = file.read(BRAND_LOGO_MAX + 1)
+        if not data or len(data) > BRAND_LOGO_MAX:
+            return jsonify({'error': 'The logo must be under 3 MB.'}), 400
+        url = save_media('brands', 'client', str(account_id), data, ext)
+    _update_account(account_id, {'brand_logo': url})
+    audit('Changed logo' if url else 'Removed logo', acct['name'])
+    return jsonify({'success': True, 'account': _account_out(account_row(account_id))})
+
+
+def copy_brand_into_auction(conn, auction_id, brand):
+    """A new auction of a branded client starts with the client's name and
+    logo as its organiser. The logo is copied into the auction's own files,
+    so ending and purging the auction never removes the client's logo."""
+    if brand['name']:
+        conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('organisation_name', ?)", (brand['name'],))
+    path = media_path(brand['logo'])
+    if path and media_restore(path):
+        try:
+            with open(_media_local(path), 'rb') as fh:
+                data = fh.read()
+            url = save_media(auction_id, 'logos', 'org', data, path.rsplit('.', 1)[-1])
+            conn.execute("INSERT OR REPLACE INTO config (key, value) VALUES ('org_logo', ?)", (url,))
+        except OSError as exc:
+            print('[brand] could not copy the logo of auction %s: %s' % (auction_id, exc), flush=True)
 
 
 @app.route('/api/console/accounts/<int:account_id>/password', methods=['POST'])
@@ -2917,7 +2998,8 @@ def card_payload(conn, player_id):
     card['attributes'] = public_attributes(card['attributes'])
     return {
         'player': card,
-        'event': {k: cfg.get(k) or '' for k in CARD_EVENT_KEYS},
+        'event': {**{k: cfg.get(k) or '' for k in CARD_EVENT_KEYS},
+                  'powered_by': brand_for_auction(g.get('auction'))['powered_by']},
         'sold_ids': [r['id'] for r in sold],
         # 1 for the most expensive buy; players sold for the same price share
         # it, and tied counts how many do.
@@ -2992,7 +3074,8 @@ def get_cards(token):
                         'ORDER BY LOWER(p.name)').fetchall()
     cfg = {r['key']: r['value'] for r in conn.execute('SELECT key, value FROM config').fetchall()}
     conn.close()
-    return jsonify({'event': {k: cfg.get(k) or '' for k in CARD_EVENT_KEYS},
+    return jsonify({'event': {**{k: cfg.get(k) or '' for k in CARD_EVENT_KEYS},
+                              'powered_by': brand_for_auction(g.auction)['powered_by']},
                     'players': [dict(r) for r in rows]})
 
 
@@ -3423,7 +3506,7 @@ def auth_me():
             out['account'] = {'name': acct['name'], 'valid_until': acct.get('valid_until'),
                               'standing': standing, 'days_left': left, 'is_demo': bool(acct.get('is_demo')),
                               'auction_limit': int(acct.get('auction_limit') or 0),
-                              'events_used': events_used(acct['id'])}
+                              'events_used': events_used(acct['id']), 'brand': brand_of(acct)}
     return jsonify(out)
 
 
@@ -3447,7 +3530,8 @@ def get_config():
         config = public_config(config)
     rules = conn.execute('SELECT * FROM category_rules').fetchall()
     conn.close()
-    return jsonify({'config': config, 'category_rules': [dict(r) for r in rules]})
+    return jsonify({'config': config, 'category_rules': [dict(r) for r in rules],
+                    'brand': brand_for_auction(g.auction)})
 
 @app.route('/api/config', methods=['POST'])
 def save_config():

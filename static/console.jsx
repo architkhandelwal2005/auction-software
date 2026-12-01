@@ -107,7 +107,7 @@ const AccountForm = ({ kind, account, onSaved, onClose }) => {
         name: account.name || '', login_id: account.login_id || '', contact: account.contact || '',
         phone: account.phone || '', email: account.email || '', notes: account.notes || '',
         valid_until: (account.valid_until || '').slice(0, 10), auction_limit: account.auction_limit ?? 1,
-        retention_days: account.retention_days ?? 10,
+        retention_days: account.retention_days ?? 10, brand_name: account.brand_name || '',
     } : {
         name: '', login_id: '', contact: '', phone: '', email: '', notes: '',
         valid_until: todayPlus(30), auction_limit: 1, retention_days: 10, amount: '',
@@ -257,7 +257,75 @@ const AuctionRow = ({ a, showClient }) => (
     </div>
 );
 
-const ClientDetail = ({ client, auctions, payments, onChanged, onClose }) => {
+// White-labelling: the client's own name and logo on its sign-in page, stage,
+// screens and cards. Only the owner can hide "Powered by Auction Pro Suite".
+const BrandPanel = ({ client, isOwner, onChanged }) => {
+    const [name, setName] = useState(client.brand_name || '');
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState('');
+    const run = async (fn) => {
+        setBusy(true); setError('');
+        try { await fn(); onChanged(); } catch (e) { setError(e.message); }
+        setBusy(false);
+    };
+    const formFields = {
+        name: client.name, login_id: client.login_id, contact: client.contact, phone: client.phone,
+        email: client.email, notes: client.notes, valid_until: client.valid_until,
+        auction_limit: client.auction_limit, retention_days: client.retention_days, brand_name: client.brand_name,
+    };
+    const save = (extra) => run(() => api('POST', `/api/console/accounts/${client.id}`, { ...formFields, ...extra }));
+    const upload = (e) => {
+        const file = e.target.files && e.target.files[0];
+        e.target.value = '';
+        if (!file) return;
+        run(async () => {
+            const body = new FormData();
+            body.append('logo', file);
+            const res = await fetch(`/api/console/accounts/${client.id}/logo`, { method: 'POST', body });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok || d.error) throw new Error(d.error || 'Upload failed');
+        });
+    };
+    const removeLogo = () => run(() => api('DELETE', `/api/console/accounts/${client.id}/logo`));
+    return (
+        <div className="bg-slate-950/60 border border-slate-800 rounded-2xl p-4 mb-6">
+            <h3 className="text-xs font-black text-slate-500 tracking-widest mb-1">BRANDING</h3>
+            <p className="text-xs text-slate-500 mb-4">Their name and logo replace ours on their sign-in page and dashboard.
+                New auctions start with them as the organiser.</p>
+            <div className="flex flex-col md:flex-row gap-4 md:items-end">
+                <div className="flex items-center gap-3">
+                    <div className="w-20 h-20 rounded-xl bg-slate-900 border border-slate-800 flex items-center justify-center overflow-hidden shrink-0">
+                        {client.brand_logo ? <img src={client.brand_logo} alt="" className="max-w-full max-h-full object-contain" />
+                            : <i className="fa-regular fa-image text-2xl text-slate-700"></i>}
+                    </div>
+                    <div className="flex flex-col gap-1.5">
+                        <label className={btn.ghost + ' text-xs cursor-pointer text-center'}>
+                            {client.brand_logo ? 'Change logo' : 'Upload logo'}
+                            <input type="file" accept="image/png,image/jpeg,image/webp,image/gif" className="hidden" onChange={upload} disabled={busy} />
+                        </label>
+                        {client.brand_logo && <button onClick={removeLogo} disabled={busy} className="text-xs text-slate-500 hover:text-red-300">Remove</button>}
+                    </div>
+                </div>
+                <div className="flex-1">
+                    <Field label="Brand name" hint="Leave blank to use none">
+                        <input className={inputCls} value={name} maxLength={60} onChange={e => setName(e.target.value)} placeholder={client.name} />
+                    </Field>
+                </div>
+                <button onClick={() => save({ brand_name: name })} disabled={busy || name === (client.brand_name || '')} className={btn.primary}>Save</button>
+            </div>
+            <label className={`flex items-start gap-3 mt-4 text-sm ${isOwner ? 'cursor-pointer' : 'opacity-60'}`}>
+                <input type="checkbox" className="mt-1 accent-amber-500" checked={!!client.white_label} disabled={!isOwner || busy}
+                       onChange={e => save({ white_label: e.target.checked })} />
+                <span><b>Hide "Powered by Auction Pro Suite"</b>
+                    <span className="block text-xs text-slate-500">{isOwner ? 'Full white-label: our name appears nowhere on their screens.'
+                        : 'Only the owner can change this.'}</span></span>
+            </label>
+            {error && <div className="text-red-400 text-sm font-bold mt-3">{error}</div>}
+        </div>
+    );
+};
+
+const ClientDetail = ({ client, auctions, payments, isOwner, onChanged, onClose }) => {
     const [editing, setEditing] = useState(false);
     const [paying, setPaying] = useState(false);
     const [creds, setCreds] = useState(null);
@@ -302,6 +370,7 @@ const ClientDetail = ({ client, auctions, payments, onChanged, onClose }) => {
                 {client.notes && <div className="whitespace-pre-wrap"><i className="fa-solid fa-note-sticky w-5 text-slate-600"></i>{client.notes}</div>}
                 <div className="text-xs text-slate-500">Created {fmtDate(client.created_at)}{client.created_by ? ` by ${client.created_by}` : ''} · Last sign-in {client.last_login_at ? fmtDate(client.last_login_at) : 'never'}</div>
             </div>
+            <BrandPanel key={client.id} client={client} isOwner={isOwner} onChanged={onChanged} />
             <div className="flex flex-wrap gap-2 mb-7">
                 <button onClick={() => setEditing(true)} className={btn.ghost}><i className="fa-solid fa-pen mr-2"></i>Edit / extend</button>
                 <button onClick={() => setPaying(true)} className={btn.ghost}><i className="fa-solid fa-indian-rupee-sign mr-2"></i>Record payment</button>
@@ -389,7 +458,7 @@ const ClientsTab = ({ data, reload }) => {
                                       onSaved={(d) => { setCreating(false); setCreds(d); reload(); }} />}
             {demo && <DemoForm onClose={() => setDemo(false)} onSaved={(d) => { setDemo(false); setCreds(d); reload(); }} />}
             {creds && <Credentials account={creds.account} password={creds.password} onClose={() => setCreds(null)} />}
-            {open && <ClientDetail client={open} auctions={data.auctions} payments={data.payments}
+            {open && <ClientDetail client={open} auctions={data.auctions} payments={data.payments} isOwner={data.isOwner}
                                    onChanged={reload} onClose={() => setOpenId(null)} />}
         </div>
     );
@@ -570,7 +639,8 @@ function Console() {
                 me && me.is_owner ? api('GET', '/api/console/accounts?kind=partner') : Promise.resolve({ accounts: [] }),
             ]);
             setData({ clients: clients.accounts, auctions: auctions.auctions, payments: pay.payments,
-                      totals: pay.totals, activity: activity.entries, help, partners: partners.accounts });
+                      totals: pay.totals, activity: activity.entries, help, partners: partners.accounts,
+                      isOwner: !!(me && me.is_owner) });
             setError('');
         } catch (e) { setError(e.message); }
     };

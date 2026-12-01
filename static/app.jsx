@@ -2061,8 +2061,10 @@ const AuctionChooser = ({ onOpen }) => {
         <div className="min-h-screen bg-slate-950 text-white px-4 py-10 md:py-16">
             <div className="max-w-3xl mx-auto">
                 <div className="text-center mb-10">
-                    <div className="text-5xl mb-4">🏆</div>
-                    <h1 className="fredoka text-3xl md:text-4xl font-black">{acct ? acct.name : 'Your Auctions'}</h1>
+                    {acct && acct.brand && acct.brand.logo
+                        ? <img src={acct.brand.logo} alt="" className="max-h-20 max-w-[220px] object-contain mx-auto mb-4" />
+                        : <div className="text-5xl mb-4">🏆</div>}
+                    <h1 className="fredoka text-3xl md:text-4xl font-black">{acct ? ((acct.brand && acct.brand.name) || acct.name) : 'Your Auctions'}</h1>
                     <p className="text-slate-400 text-sm mt-2">Every auction keeps its own players, teams and results.</p>
                     {consoleUser && (
                         <a href="/console" className="inline-flex items-center gap-2 mt-4 text-xs font-bold text-amber-400 hover:text-amber-300">
@@ -2249,6 +2251,8 @@ function App() {
             setPlayers(Array.isArray(pd) ? pd : []);
             setStats(sd || {});
             setConfig(cd.config || {});
+            // A white-labelled client's tab shows its own name, not ours.
+            document.title = (cd.brand && cd.brand.name) || (cd.config && cd.config.event_name) || 'Auction Pro Suite';
             
             setCatRules(cd.category_rules || []);
             

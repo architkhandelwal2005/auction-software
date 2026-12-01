@@ -1,0 +1,4 @@
+{# The small "Powered by" line. Only the owner can hide it for a client (white-label). #}
+{% if brand.powered_by %}
+<div class="aps-powered-by" style="position:fixed;{{ powered_by_at | default('right:12px;bottom:8px') }};z-index:40;pointer-events:none;font:600 11px/1.2 system-ui,-apple-system,'Segoe UI',sans-serif;letter-spacing:.03em;color:inherit;opacity:.45">Powered by <b>Auction Pro Suite</b></div>
+{% endif %}
